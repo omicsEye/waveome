@@ -1171,7 +1171,10 @@ def calc_permutation_pvalues(
         np.logspace(np.log10(0.02), np.log10(tail_floor),
                     n_tau - n_tau // 2),
     ])
-    model = sm.QuantReg(y, sm.add_constant(x))
+    # has_constant="add": when every test shares one null SD, x is constant
+    # and add_constant would otherwise skip the intercept, leaving one
+    # coefficient where two are read below.
+    model = sm.QuantReg(y, sm.add_constant(x, has_constant="add"))
     coefs = []
     for t in taus:
         try:
