@@ -2,7 +2,6 @@ import contextlib
 import time
 import warnings
 from ctypes import ArgumentError
-from xml.etree.ElementInclude import include
 
 import gpflow
 import joblib
