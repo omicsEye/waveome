@@ -376,7 +376,8 @@ def get_mixed_preds(mod, x_input):
     except:
         return preds
 
-def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = None):
+def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = None,
+                alpha=1.0):
     from scipy.special import kl_div
     from scipy.stats import nbinom, norm
 
@@ -421,10 +422,9 @@ def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = N
         else:
             nb_preds = y_pred
 
-        try:
-            nb_sig2 = nb_preds + est_m.k_constant * nb_preds ** 2 +  1e-6
-        except:
-            nb_sig2 = nb_preds + 1.0 * nb_preds ** 2 +  1e-6
+        # alpha is the NB dispersion. (This once read est_m.k_constant, which
+        # is statsmodels' count of constant columns, so it was always 1.)
+        nb_sig2 = nb_preds + alpha * nb_preds ** 2 +  1e-6
         nb_p = nb_preds / nb_sig2 + 1e-6
         nb_n = nb_preds ** 2 / (nb_sig2 - nb_preds) + 1e-6
         q_x = nbinom(n=nb_n, p=nb_p).pmf(y_trans)
@@ -434,8 +434,7 @@ def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = N
         #     exog_smooth = x["time"]
         # )
         gam_preds = y_pred
-        k_const = 1 if est_m is None else est_m.k_constant
-        nb_sig2 = gam_preds + k_const * gam_preds ** 2 + 1e-6
+        nb_sig2 = gam_preds + alpha * gam_preds ** 2 + 1e-6
         nb_p = gam_preds / nb_sig2 + 1e-6
         nb_n = gam_preds ** 2 / (nb_sig2 - gam_preds) + 1e-6
         q_x = nbinom(n=nb_n, p=nb_p).pmf(y_trans)
@@ -644,7 +643,7 @@ def fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict):
     ~8% with normal-theory tests.) A term that does not vary in the training
     data (every unit in one arm) is left out. The dispersion is chosen from 1-10 by
     log-likelihood, terms with Wald p < 0.05 are selected, and the model is
-    refit on them.
+    refit on them. The KL uses the chosen dispersion (1 when nothing fits).
 
     Returns the selected terms, train/holdout KL and MSE, and a status: "ok",
     "no_fit" (no dispersion fit; training-mean prediction) or "wald_failed"
@@ -693,7 +692,6 @@ def fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict):
             hat = np.repeat(train_df[o].mean(), repeats=df.shape[0])
         else:
             hat = final.predict(df)
-        # est_m=None: the KL uses dispersion 1, as it always has for the GLM
         out[f"{part}_kl"] = calc_kl_all(
             n=true[o]["n"],
             p=true[o]["p"],
@@ -701,7 +699,8 @@ def fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict):
             y=df[o],
             est_m=None,
             m_type="glm",
-            y_pred=hat
+            y_pred=hat,
+            alpha=1 if best_alpha is None else best_alpha
         )
         out[f"{part}_mse"] = mean_squared_error(y_true=df[o], y_pred=hat)
     return out
@@ -725,7 +724,8 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
     intercept, and holdout times are clipped to the training range (the
     spline's knots). The dispersion is chosen from 1-10 by log-likelihood,
     the time spline and time:treat are tested jointly (Wald, p < 0.05), and
-    the model is refit on the selected terms.
+    the model is refit on the selected terms. The KL uses the chosen
+    dispersion (1 when nothing fits).
 
     Returns the selected terms, train/holdout KL and MSE, and a status: "ok",
     "no_fit" (no dispersion fit; training-mean prediction) or "wald_failed"
@@ -794,7 +794,6 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
     out = {"features": ",".join(features), "status": status}
     for part, df, true in [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)]:
         hat = predict(df)
-        # est_m=None: the KL uses dispersion 1, as it always has for the GAM
         out[f"{part}_kl"] = calc_kl_all(
             n=true[o]["n"],
             p=true[o]["p"],
@@ -802,7 +801,8 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
             y=df[o],
             est_m=None,
             m_type="gam",
-            y_pred=hat
+            y_pred=hat,
+            alpha=1 if best_alpha is None else best_alpha
         )
         out[f"{part}_mse"] = mean_squared_error(y_true=df[o], y_pred=hat)
     return out

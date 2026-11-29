@@ -14,7 +14,8 @@ anything; its GAM could not test treat or treat x time. Checked here:
      instead of failing;
   5. the GAM predicts a finite holdout KL for a unit whose training counts
      are all zero and for a unit with no training rows;
-  6. sim_baseline_refit.py refits finished cells, marks a cell whose stored
+  6. both score their KL with the dispersion they selected, not 1;
+  7. sim_baseline_refit.py refits finished cells, marks a cell whose stored
      value does not match its regenerated data as unverified, and resumes
      without adding rows; sim_aggregate.py --baseline-refit then uses only
      verified rows.
@@ -50,7 +51,7 @@ CELL = dict(rate=4.0, units=10, epsilon=0.0, alpha=10.0)
 
 
 def nb_data(n_units=40, rate=8, treat_effect=1.0, time_effect=0.8, curve=0.0,
-            all_control=False, seed=9102):
+            all_control=False, alpha=0.5, seed=9102):
     """Counts from an NB GLM with a unit intercept, a treatment shift, a
     treatment-specific time slope and a time curve shared by both arms, with
     the dicts the baselines' KL needs."""
@@ -64,7 +65,6 @@ def nb_data(n_units=40, rate=8, treat_effect=1.0, time_effect=0.8, curve=0.0,
     unit = rng.normal(0, 0.3, n_units)[df.id]
     mu = np.exp(1 + unit + treat_effect * df.treat + time_effect * df.treat * df.time
                 + curve * (df.time ** 2 - 0.75))
-    alpha = 0.5
     n, p = 1 / alpha, 1 / (1 + alpha * mu)
     df["y1"] = rng.negative_binomial(n, p).astype(float)
     true = {"y1": {"n": np.full(len(df), n), "p": p.to_numpy()}}
@@ -140,6 +140,28 @@ def check_gam_sparse_units():
     print("[ok] the GAM predicts units with all-zero training counts and units without training rows")
 
 
+def check_kl_dispersion():
+    """With dispersion 5 in the data, each baseline's KL uses the dispersion
+    it selected (the same for train and holdout), and that KL is lower than
+    with dispersion 1."""
+    tr, ho, td, hd = nb_data(n_units=60, curve=0.6, alpha=5.0)
+    kl = h.calc_kl_all
+    for fit in [h.fit_nb_glm, h.fit_nb_gam]:
+        seen = []
+        h.calc_kl_all = lambda *a, **k: seen.append(k) or kl(*a, **k)
+        try:
+            out = fit("y1", tr, ho, td, hd)
+        finally:
+            h.calc_kl_all = kl
+        assert out["status"] == "ok", out
+        alphas = {k["alpha"] for k in seen}
+        assert len(seen) == 2 and len(alphas) == 1 and alphas.pop() >= 3, seen
+        at_one = kl(**{**seen[1], "alpha": 1.0})
+        assert out["holdout_kl"] < at_one, (out["holdout_kl"], at_one)
+        print(f"[ok] {fit.__name__} scores its KL at its selected dispersion "
+              f"{seen[1]['alpha']} (holdout KL {out['holdout_kl']:.1f}, {at_one:.1f} at 1)")
+
+
 def write_cell(cells, run_id, stored_kl, n_train):
     met = pd.DataFrame([dict(model=m, output=o, features="", train_kl=0.1, holdout_kl=0.1,
                              train_mse=1.0, holdout_mse=1.0)
@@ -200,6 +222,7 @@ def main():
     check_gam_selects()
     check_one_arm()
     check_gam_sparse_units()
+    check_kl_dispersion()
     check_refit_end_to_end()
     print("\nall checks passed")
 
