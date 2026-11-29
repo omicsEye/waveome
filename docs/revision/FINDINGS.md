@@ -2148,3 +2148,71 @@ includes the unit term and interactions; with 1-8 visits per unit the new
 construction raises mean |rho| on true effects (0.572 -> 0.604, 6/6
 detected under both) with 1/6 nulls at p<0.05; an empty refit returns the
 centred outcome.
+
+## 31. Two proposed changes to `calc_permutation_pvalues` tested on saved draws; neither adopted (2026-11-29)
+
+A cleanup pass after PR #21 proposed two changes to the frozen p-value
+construction. Both were scored on draws already on disk, so no refits were
+needed:
+
+- **gate**: leave tests with null SD < `degenerate_tol` out of the quantile
+  regression fit and out of the 1/N tail floor. Their own p-values are
+  unchanged. Motivation: section 24 found the fit "dominated by the
+  degenerate mass".
+- **guard**: section 24's option 3. As written ("SD outside the range the
+  regression was fit on") it can never trigger, because every test's own
+  draws are part of the fit. It was scored as a local-support rule instead:
+  a test with fewer than 5 other live tests whose SD is within a factor of 2
+  gets its own empirical p, (1 + #exceed)/(1 + n). Both cutoffs were chosen
+  by hand and not tuned.
+
+The harness reproduces the shipped p-values bit-for-bit on all eight strata
+(iHMP x 4, stage 1 x 2, stage 2 x 2). It also reproduces the reported iHMP
+counts at q <= 0.10: 166 / 3 / 4 / 2, 168 HBI and 6 temporal features.
+The decision rule was set before scoring: replace shipped only if a
+candidate (i) brings wide-null false positives closer to 0.05, (ii) keeps
+every SD band within 2 Monte Carlo SEs of 0.05, and (iii) keeps stage 2 FDR
+at or below nominal with power down by at most 0.01.
+
+**Calibration by leaving one draw out.** In each test, one null draw stands
+in for the observed statistic and the remaining draws are its null. That
+draw is exchangeable with the others under the permutation null, so every
+test in every stratum is a known null, iHMP included. Ten seeded replicates
+(seed 9102 + r) were run. SEs count distinct tests, because replicates
+share draws. Fraction of tests with p < 0.05, all sets pooled:
+
+| null SD | tests | SE | shipped | gate | guard | gate+guard |
+|---|---|---|---|---|---|---|
+| 1e-6 .. 1e-2 | 806 | 0.008 | 0.002 | 0.002 | 0.002 | 0.002 |
+| > 1e-2 | 568 | 0.009 | 0.055 | 0.054 | 0.053 | 0.053 |
+| > 2 | 146 | 0.018 | 0.045 | 0.045 | 0.043 | 0.042 |
+
+By set, the shipped wide-null rates (SD > 1e-2) are 0.053 for iHMP (298
+tests), 0.048 for stage 1 (44 tests) and 0.058 for stage 2 (226 tests). The
+shipped construction is calibrated for wide nulls and conservative for
+narrow ones. Section 24's 0.074 / 0.059 came from stage 1's 27 lin and 17
+SE wide tests, where the SE is about 0.04 to 0.05, so it was within noise. In stage 1 the guard looks more
+conservative only because 20 draws per test put a floor of 1/21 under any
+guarded p.
+
+**Stage 2 (truth known).** The guard gives the same answers as shipped at
+q = 0.01, 0.05 and 0.10. The gate loses one true positive at q = 0.05
+(power 0.893 -> 0.884). FDR is 0.010 / 0.029 / 0.048 for every candidate.
+
+**iHMP, q <= 0.10.** The gate changes nothing. The guard drops one temporal
+feature, `C8p_QI171` (SE:time_from_max, null SD 0.099), whose p rises from
+6e-5 to 0.0099. That is the per-test floor 1/(1 + 100), which can never
+clear BH in a 564-test stratum.
+
+**Decision: shipped kept.** Read literally, the gate passes all three
+criteria: 0.054 vs 0.055, and a power drop of 0.009. But the improvement is
+about a ninth of an SE. The rule should have required an improvement of
+meaningful size, and none is. The guard costs a real hit and gains nothing.
+This agrees with TODO A1: the frozen construction stays, and section 24's
+wide-null concern is resolved by this check.
+
+**Fixed in the same pass (no result changes).** If every test in a stratum
+shares one null SD (a single test, or identical nulls), `add_constant`
+skipped the intercept and the function raised `IndexError`. It now passes
+`has_constant="add"`. All saved strata give bit-identical p-values.
+Acceptance: `tests/test_permutation_pvalues_constant_scale.py`.
