@@ -94,6 +94,15 @@ kern_out = {'y1': {'model': k1},
             'y4': {'model': k4}}
 
 # Functions
+def train_rows(n_rows, random_seed):
+    """Positions of the training rows in simulate_split's 80/20 split of a
+    cell's n_rows rows (sim_data numbers its rows 0..n_rows-1). The split's
+    random state is its own, so computing it leaves numpy's global stream,
+    which sim_data draws from, untouched."""
+    return (pd.RangeIndex(n_rows).to_series()
+            .sample(frac=0.8, random_state=random_seed).index.to_numpy())
+
+
 def sim_data(
     rate=12,
     num_units=50,
@@ -111,16 +120,30 @@ def sim_data(
     # Set random seed
     if random_seed is not None:
         np.random.seed(random_seed)
-    # Assign treatment group to each unit
-    #treat_group = np.repeat([0,1], num_units/2)
-    prob_treat = np.random.beta(a=1, b=1)
-    treat_group = np.random.binomial(n=1, p=prob_treat, size=num_units)
+    if num_units < 2:
+        raise ValueError("sim_data needs at least 2 units, one per treatment arm")
 
-    # Sample number of observations for each unit
-    if fixed_num:
-        num_obs = np.repeat(rate, num_units)
-    else:
-        num_obs = np.random.poisson(lam=rate, size=num_units)
+    # Assign treatment group to each unit and sample its number of
+    # observations, redrawn until both arms have rows in the training split
+    # (simulate_split's; the whole data when there is no seed), so every cell
+    # has a treatment contrast to learn from. A first draw that has one is
+    # kept, so those seeds' data are as before; only one-arm seeds change.
+    #treat_group = np.repeat([0,1], num_units/2)
+    while True:
+        prob_treat = np.random.beta(a=1, b=1)
+        treat_group = np.random.binomial(n=1, p=prob_treat, size=num_units)
+
+        # Sample number of observations for each unit
+        if fixed_num:
+            num_obs = np.repeat(rate, num_units)
+        else:
+            num_obs = np.random.poisson(lam=rate, size=num_units)
+
+        row_treat = np.repeat(treat_group, num_obs)
+        if random_seed is not None:
+            row_treat = row_treat[train_rows(len(row_treat), random_seed)]
+        if len(np.unique(row_treat)) == 2:
+            break
 
     # Sample from uniform distribution for observation times
     x = np.concatenate(
@@ -607,7 +630,7 @@ def simulate_split(kern_out, rate, num_units, epsilon, alpha, random_seed):
         return None, None, None, None, None
 
     # Then split into training and holdout
-    train_idx = sim_df.sample(frac=0.8, random_state=random_seed).index.to_numpy()
+    train_idx = train_rows(len(sim_df), random_seed)
     train_df = sim_df.iloc[train_idx]
     holdout_df = sim_df.iloc[sim_df.index.difference(train_idx)]
     #print(f"{train_df.shape=}, {holdout_df.shape=}")

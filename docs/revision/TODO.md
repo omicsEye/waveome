@@ -98,6 +98,35 @@ Status: `[ ]` open · `[~]` in progress · `[x]` done
   - Reinstall the library on the cluster only when no sweep jobs are
     running.
 
+- [~] **A3. Every simulated cell has both treatment arms in training —
+  code done 2026-11-29; 729 cells to rerun on Pegasus.** Author decision:
+  every cell has at least one unit in each arm.
+  *Found:* `sim_data` draws `prob_treat ~ Beta(1, 1)` per cell, so every
+  unit was in one arm in 12-13 of 50 replicates at 10 units (4-5 at 50, 2 at
+  100, 1 at 500), and in 3 more replicates at 10 units the 80/20 split put
+  one arm wholly in the holdout. Those cells have no treatment contrast: no
+  method can detect `treat`, and y3's treat x time term is then a plain
+  time trend, so a correct `time` call was scored as an error at the term
+  level.
+  *Fix:* `sim_data` redraws the arm assignment and observation counts until
+  both arms have rows in `simulate_split`'s training split (`train_rows`).
+  A seed whose first draw passes keeps it, so its data and its finished
+  cell are unchanged; only the 729 redrawn cells (54 large, 675 small) have
+  new data.
+  *Acceptance:* `tests/test_sim_treat_arms.py` (both arms in every training
+  split; passing seeds keep their first draw; listed seeds are redrawn;
+  `train_rows` is the old split), and the new code reproduces the committed
+  code's data exactly for every seed that passes.
+  *Pegasus, once the running sweep has finished (queued tasks read the
+  script when they start, so pull only when nothing is queued):*
+  1. pull; `python sim_redrawn_cells.py --files ./sim_waveome_output/cells`
+     lists the stale pickles and checkpoints: check, then delete them;
+  2. `python sim_redrawn_cells.py` prints the array task ids to resubmit
+     per SIZE and TASK_OFFSET (large tasks 1-450 are the 500 x 16 cells:
+     8 CPUs, 90G);
+  3. then the baseline refit (one run, after these cells finish), and
+     rerun `sim_snr_table.py`, whose table includes redrawn seeds.
+
 ## B. Notebook work (unblocked -- A1 needs no re-run)
 
 - [x] ~~B1. Regenerate~~ — not needed; A1 changes no results.
