@@ -13,7 +13,8 @@ anything; its GAM could not test treat or treat x time. Checked here:
   4. a cell with every unit in one arm drops treat (GLM) or time*treat (GAM)
      instead of failing;
   5. the GAM predicts a finite holdout KL for a unit whose training counts
-     are all zero and for a unit with no training rows;
+     are all zero and for a unit with no training rows, both from the mean
+     fitted intercept (not ~0);
   6. both score their KL with the dispersion they selected, not 1, and the
      dispersion grid reaches the sweep's lowest, 0.5;
   7. an all-zero training outcome is "no_fit", and a Wald test returning
@@ -137,10 +138,25 @@ def check_gam_sparse_units():
     copied = (ho.id == ho.id.iloc[-1]).to_numpy()
     ho = pd.concat([ho, ho[copied].assign(id=tr.id.max() + 1)])
     hd = {"y1": {k: np.concatenate([v, v[copied]]) for k, v in hd["y1"].items()}}
-    out = h.fit_nb_gam("y1", tr, ho, td, hd)
+    # The zero unit's holdout rows again, as a unit with no training rows
+    zero = (ho.id == zero_unit).to_numpy()
+    ho = pd.concat([ho, ho[zero].assign(id=tr.id.max() + 2)])
+    hd = {"y1": {k: np.concatenate([v, v[zero]]) for k, v in hd["y1"].items()}}
+    seen, kl = [], h.calc_kl_all
+    h.calc_kl_all = lambda *a, **k: seen.append(k) or kl(*a, **k)
+    try:
+        out = h.fit_nb_gam("y1", tr, ho, td, hd)
+    finally:
+        h.calc_kl_all = kl
     assert out["status"] == "ok", out
     assert np.isfinite([out[k] for k in ["train_kl", "holdout_kl", "train_mse", "holdout_mse"]]).all(), out
-    print("[ok] the GAM predicts units with all-zero training counts and units without training rows")
+    # Both get the mean intercept, not a prediction of ~0
+    hat = np.asarray(seen[1]["y_pred"])
+    as_zero = hat[np.flatnonzero(zero)]
+    as_new = hat[len(zero) + np.arange(zero.sum())]
+    assert np.allclose(as_zero, as_new) and (as_zero > 0.1).all(), (as_zero, as_new)
+    print("[ok] the GAM predicts units with all-zero training counts and units without "
+          "training rows, both with the mean intercept")
 
 
 def check_kl_dispersion():

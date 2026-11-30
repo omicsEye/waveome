@@ -404,7 +404,7 @@ def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = N
     from scipy.stats import nbinom, norm
 
     # Get prob of observations under true distribution
-    p_x = nbinom(n=n, p=p).pmf(y)
+    p_x = true_pmf(n, p, y)
 
     # Transform outcome if on log scale
     if log_y:
@@ -470,15 +470,59 @@ def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = N
     else:
         ValueError("Unknown m_type requested.")
 
-    # Truncate probabilities
-    p_x[p_x <= 0] = 0.001
-    p_x[p_x >= 1] = 0.999
+    # Truncate probabilities (p_x already is, in true_pmf)
     q_x[q_x <= 0] = 0.001
     q_x[q_x >= 1] = 0.999
     # q_x[np.isnan(q_x)] = np.nanmax(q_x)
 
     # return np.sum(kl_div(p_x, q_x))
     return np.mean(np.log(p_x / q_x))
+
+
+def true_pmf(n, p, y):
+    """Probability of each count under the true NB, floored as the KL always
+    has (an underflow to 0 counts as 0.001), so every method's KL in a cell
+    shares the same true-model term."""
+    from scipy.stats import nbinom
+    p_x = np.asarray(nbinom(n=n, p=p).pmf(y), dtype=float)
+    p_x[p_x <= 0] = 0.001
+    p_x[p_x >= 1] = 0.999
+    return p_x
+
+
+def log_count_prob(y, mu, sd):
+    """log P(count y) under a Normal(mu, sd) model of log(y + 1): the
+    probability of the log(y + 1) values that round to count y,
+    [log(y + 0.5), log(y + 1.5)), with everything below log(1.5) on 0.
+    Computed in log space, so a far tail does not cancel to 0; floored at
+    log(1e-300)."""
+    from scipy.special import log_ndtr
+    y, mu, sd = (np.asarray(v, dtype=float) for v in (y, mu, sd))
+    a = np.where(y == 0, -np.inf, (np.log(y + 0.5) - mu) / sd)
+    b = (np.log(y + 1.5) - mu) / sd
+    # Phi(b) - Phi(a) = Phi(-a) - Phi(-b): work in the lower tail
+    flip = a > 0
+    hi, lo = np.where(flip, -a, b), np.where(flip, -b, a)
+    log_hi = log_ndtr(hi)
+    with np.errstate(divide="ignore"):
+        out = log_hi + np.log1p(-np.exp(log_ndtr(lo) - log_hi))
+    return np.maximum(out, np.log(1e-300))
+
+
+def calc_kl_log_normal(n, p, y, mu, sd):
+    """KL (mean log p_true / q over the observations) of a Gaussian model of
+    log(y + 1) with mean mu and sd, on the count scale like the NB models: q
+    is the probability of each observed count (log_count_prob). calc_kl_all's
+    Gaussian branches used a density of log(y + 1) as q, which is on another
+    scale from the true count pmf and put these methods ~0.3-1.5 nats per
+    observation ahead of the NB methods."""
+    return float(np.mean(np.log(true_pmf(n, p, y)) - log_count_prob(y, mu, sd)))
+
+
+def log_normal_count_mean(mu, sd):
+    """Mean count under a Normal(mu, sd) model of log(y + 1), the point
+    prediction scored by MSE. (exp(mu) is the median of y + 1, not of y.)"""
+    return np.exp(np.asarray(mu, dtype=float) + np.asarray(sd, dtype=float) ** 2 / 2) - 1
 
 
 # NB-ARD uses waveome's own sparse approximation (SparseGP in
@@ -745,12 +789,14 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
     real time trend (~4-42% at 40 units, against ~89% here). The unit
     intercepts absorb treat, so a treat main effect is not tested. Null
     terms are called in ~1% of datasets. Units whose training counts are all
-    zero carry no information on time and are left out of the fit; they
-    predict ~0. A holdout unit without training rows gets the mean fitted
-    intercept, and holdout times are clipped to the training range (the
-    spline's knots). The dispersion is chosen from 0.5 and 1-10 by
-    log-likelihood, the time spline and time:treat are tested jointly (Wald,
-    p < 0.05), and the model is refit on the selected terms. The KL uses the chosen
+    zero carry no information on time and are left out of the fit. They,
+    and holdout units without training rows, get the mean fitted intercept:
+    a zero in a unit's one or two training rows is weak evidence that its
+    mean is 0, and predicting ~0 cost hundreds of nats of holdout KL when it
+    was not. Holdout times are clipped to the training range (the spline's
+    knots). The dispersion is chosen from 0.5 and 1-10 by log-likelihood,
+    the time spline and time:treat are tested jointly (Wald, p < 0.05), and
+    the model is refit on the selected terms. The KL uses the chosen
     dispersion (1 when nothing fits).
 
     Returns the selected terms, train/holdout KL and MSE, and a status: "ok",
@@ -805,7 +851,8 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
         if final is None:
             return np.repeat(train_df[o].mean(), repeats=df.shape[0])
         # The linear predictor without the unit intercept (from a reference
-        # unit), plus each unit's own intercept, or the mean one if it has none
+        # unit), plus each unit's own intercept, or the mean one if it was not
+        # in the fit (no training rows, or all-zero training counts)
         df = df.assign(
             uid=df["id"].astype(str),
             time=df["time"].clip(lower=fit_df["time"].min(), upper=fit_df["time"].max())
@@ -818,8 +865,7 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
         )
         eta = (np.log(np.asarray(final.predict(df.assign(uid=ref)))) - intercept[ref]
                + df["uid"].map(intercept).fillna(intercept.mean()).to_numpy())
-        all_zero = (~df["uid"].isin(units) & df["id"].isin(train_df["id"])).to_numpy()
-        return np.where(all_zero, 1e-3, np.exp(eta))
+        return np.exp(eta)
 
     out = {"features": ",".join(features), "status": status}
     for part, df, true in [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)]:
