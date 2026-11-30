@@ -250,24 +250,42 @@ def retrieve_features_in_models(model_object):
     return out
 
 def fit_mixed_models(lm_train_df, out_var="y1"):
-    model_name_list = ["m_full", "m_time", "m_treat", "m_intercept", "m_fe"]
-    formula_list = 5*[f"{out_var} ~ time + treat"]
-    re_list = ["1 + time + treat", "1 + time", "1 + treat", "1", ""]
+    """The candidate models of fit_mixed: fixed effects time, treat and
+    time:treat, with a random intercept and time slope per unit, a random
+    intercept only, or no random effects. Fit by maximum likelihood
+    (reml=False), so the likelihood-ratio tests of return_linear_terms compare
+    log-likelihoods on one footing (REML ones are not comparable across
+    models, or with the GLM's). A term that does not vary in the training data
+    is left out (time:treat with it), with any random slope on it.
+
+    There is no random slope on treat: treat is constant within each unit,
+    so such a "slope" only lets the between-unit variance differ by arm,
+    which is not a treatment effect on the mean, yet it was scored as a
+    treat call (in ~6-8% of fits on outcomes without one)."""
+    model_name_list = ["m_time", "m_intercept", "m_fe"]
+    terms = [t for t in ["time", "treat"] if lm_train_df[t].nunique() > 1]
+    if len(terms) == 2:
+        terms.append("time:treat")
+    formula = f"{out_var} ~ {'+'.join(terms) or '1'}"
+    re_list = ["1 + time", "1", ""]
 
     out_dict = {}
 
-    for m, f, r in zip(model_name_list, formula_list, re_list):
+    for m, r in zip(model_name_list, re_list):
+        if any(t.strip() not in terms for t in r.split("+")[1:]):
+            out_dict[m] = None
+            continue
         try:
             if m != "m_fe":
                 out_dict[m] = mixedlm(
-                    formula=f,
+                    formula=formula,
                     re_formula=r,
                     data=lm_train_df,
                     groups="id"
-                ).fit()
+                ).fit(reml=False)
             else:
                 out_dict[m] = glm(
-                    formula=f,
+                    formula=formula,
                     data=lm_train_df
                 ).fit()
         except: # (np.linalg.LinAlgError, ValueError) as e:
@@ -288,38 +306,19 @@ def test_ll(larger_model, smaller_model):
             return 1.
         df = len(larger_model.params) - len(smaller_model.params)
         val = -2 * (smaller_model.llf - larger_model.llf)
-        return chi2.pdf(x=val, df=df)
+        return chi2.sf(x=val, df=df)
 
 def mean_squared_error(y_true, y_pred, y_int=None):
     # Fill in missing predictions with training mean
     y_pred[np.isnan(y_pred)] = y_int
     return np.mean((y_true - y_pred) ** 2)
 
-def return_linear_terms(m_full, m_time, m_treat, m_intercept, m_fe, df, cutoff=0.05):
-    # Get best random effects portion from single effect
-    if m_time is None and m_treat is None:
-        best_single = None
-        best_re_vals = []
-    elif m_time is None:
-        best_single = m_treat
-        best_re_vals = ["id", "id*treat"]
-    elif m_treat is None:
-        best_single = m_time
-        best_re_vals = ["id", "id*time"]
-    elif m_time.llf > m_treat.llf:
-        best_single = m_time
-        best_re_vals = ["id", "id*time"]
-    else:
-        best_single = m_treat
-        best_re_vals = ["id", "id*treat"]
-
-    # Now search through nested models
-    if test_ll(m_full, best_single) < 0.05:
-        b_mod = m_full
-        re_vals = ["id", "id*time", "id*treat"]
-    elif test_ll(best_single, m_intercept) < 0.05:
-        b_mod = best_single
-        re_vals = best_re_vals
+def return_linear_terms(m_time, m_intercept, m_fe, df, cutoff=0.05):
+    # Random effects: a time slope, else an intercept, else none, each kept
+    # when a likelihood-ratio test prefers it to the next simpler structure
+    if test_ll(m_time, m_intercept) < 0.05:
+        b_mod = m_time
+        re_vals = ["id", "id*time"]
     elif test_ll(m_intercept, m_fe) < 0.05:
         b_mod = m_intercept
         re_vals = ["id"]
@@ -335,21 +334,11 @@ def return_linear_terms(m_full, m_time, m_treat, m_intercept, m_fe, df, cutoff=0
     fe_vals = wt.table.query("pvalue < 0.05").index.tolist()
     fe_vals = [x for x in fe_vals if "Intercept" not in x]
 
-    # Refit best model (check random effects then simplify formula)
-    if len(best_re_vals) > 1:
-        re_form = "1+" + "+".join([x.replace("id*", "") for x in best_re_vals if x != "id"])
-    elif len(best_re_vals) == 1:
-        re_form = "1"
-    else:
-        re_form = ""
+    # Refit on the selected fixed effects, with the chosen model's random
+    # effects (by ML, as the candidates were fit)
+    re_form = "1" + "".join("+" + x.replace("id*", "") for x in re_vals if x != "id")
+    fe_form = f"{b_mod.model.endog_names} ~ {'+'.join(fe_vals) or '1'}"
 
-    # New formula
-    if len(fe_vals) > 0:
-        exog_form = '+'.join([x for x in b_mod.wald_test_terms(scalar=True).table.query("pvalue < 0.05").index if x != 'Intercept' ])
-    else:
-        exog_form = "1"
-    fe_form = f"{b_mod.model.endog_names} ~ {exog_form}"
-    
     try:
         if isinstance(b_mod, sm.genmod.generalized_linear_model.GLMResultsWrapper):
             b_mod_out = glm(
@@ -362,41 +351,86 @@ def return_linear_terms(m_full, m_time, m_treat, m_intercept, m_fe, df, cutoff=0
                 re_formula=re_form,
                 data=df,
                 groups="id"
-            ).fit()
+            ).fit(reml=False)
     except:
         b_mod_out = b_mod
 
-    return b_mod_out, (fe_vals + re_vals)
+    return b_mod_out, ([x.replace(":", "*") for x in fe_vals] + re_vals)
 
 
 def get_mixed_preds(mod, x_input):
+    """Predictions on the model's (log) scale: the fixed effects plus, for a
+    mixed model, each unit's predicted random effects times their regressors
+    (1 for the random intercept, which statsmodels names after the grouping
+    column, "id"; the covariate for a random slope). A unit the fit did not
+    see gets random effects of 0. (This once multiplied the random intercept
+    by the unit's id number.)"""
+    preds = np.asarray(mod.predict(x_input), dtype=float)
+    if hasattr(mod, "random_effects"):
+        re = pd.DataFrame(mod.random_effects).T
+        for name in re.columns:
+            b = x_input["id"].map(re[name]).fillna(0.0).to_numpy(dtype=float)
+            z = x_input[name].to_numpy(dtype=float) if name in ("time", "treat") else 1.0
+            preds = preds + b * z
+    return preds
 
-    # Get fixed effect component first
-    preds = mod.predict(x_input)
+
+def mixed_pred_sd(mod, x_input):
+    """Predictive SD on the model's (log) scale for get_mixed_preds: the
+    residual SD, plus, for a unit the fit did not see (whose random effects
+    are unknown, not 0), the random effects' variance at its covariates."""
+    var = np.full(len(x_input), float(mod.scale))
+    if hasattr(mod, "random_effects"):
+        cov = mod.cov_re
+        z = np.column_stack([
+            x_input[name].to_numpy(dtype=float) if name in ("time", "treat")
+            else np.ones(len(x_input)) for name in cov.index])
+        unseen = ~x_input["id"].isin(list(mod.random_effects)).to_numpy()
+        var = var + unseen * np.einsum("ij,jk,ik->i", z, cov.to_numpy(), z)
+    return np.sqrt(var)
+
+
+def fit_mixed(o, train_df, holdout_df, train_dict, holdout_dict):
+    """Gaussian linear mixed model of log(y + 1) for outcome `o`, units as
+    groups: fixed effects time, treat and time:treat, with a random intercept
+    and time slope, an intercept only, or no random effects, chosen by
+    likelihood-ratio tests (fit_mixed_models, return_linear_terms), then
+    refit on the fixed effects with Wald p < 0.05. Features are the selected
+    fixed effects (time, treat, time*treat) and random effects (id,
+    id*time). (time:treat is new, as it was for the GLM: without it the
+    model could not call the interaction.)
+
+    Scored on the count scale like the NB methods: the KL uses each count's
+    probability under the model (calc_kl_log_normal), with the predictive SD
+    of mixed_pred_sd, and the MSE uses the model's mean count. (The KL once
+    used a density of log(y + 1), whose mean was a count and whose SD was the
+    raw counts'.)
+
+    Returns the features, train/holdout KL and MSE, and a status: "ok" or
+    "no_fit" (no model; the training mean and SD of log(y + 1)).
+    """
+    def log_scale(df):
+        return df.assign(**{o: np.log(df[o] + 1)}).astype({"id": str})
+
+    lm_train_df = log_scale(train_df)
     try:
-        if hasattr(mod, "random_effects"):
-            re_shape = list(mod.random_effects.values())[0].values.shape
-            # Get random effect values for each group
-            b_is = np.array([
-                mod.random_effects[x[1]["id"]].values.astype(float)
-                if x[1]["id"] in mod.random_effects else np.zeros(shape=re_shape)
-                for x in x_input.iterrows()
-            ])
-            # Get observed value for each random effect
-            z_is = np.array([
-                x[1][mod.random_effects[x[1]["id"]].index].values.astype(float)
-                if x[1]["id"] in mod.random_effects else np.zeros(shape=re_shape)
-                for x in x_input.iterrows()
-            ])
-            # Overwrite ID with an indiciator
-            np.put(a=z_is, ind=0, v=1)
-            # Sum up all random effect contributions
-            re_preds = np.sum(z_is * b_is, axis=1)
-            preds += re_preds
+        best, feats = return_linear_terms(**fit_mixed_models(lm_train_df, out_var=o), df=lm_train_df)
+    except Exception:
+        best, feats = None, []
 
-        return preds
-    except:
-        return preds
+    out = {"features": ",".join(feats), "status": "ok" if best is not None else "no_fit"}
+    for part, df, true in [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)]:
+        lm_df = log_scale(df)
+        if best is None:
+            mu = np.full(len(df), lm_train_df[o].mean())
+            sd = np.full(len(df), lm_train_df[o].std())
+        else:
+            mu, sd = get_mixed_preds(best, lm_df), mixed_pred_sd(best, lm_df)
+        y = df[o].to_numpy(dtype=float)
+        out[f"{part}_kl"] = calc_kl_log_normal(true[o]["n"], true[o]["p"], y, mu, sd)
+        out[f"{part}_mse"] = float(np.mean((y - log_normal_count_mean(mu, sd)) ** 2))
+    return out
+
 
 def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = None,
                 alpha=1.0):
@@ -1127,87 +1161,14 @@ def run_simulation(
     # Then perform mixed modeling #
     ###############################
     print("Mixed LM")
-    # Fit models
     for o in output_names:
-
-        # Fit models
-        mm_dict = fit_mixed_models(lm_train_df, out_var=o)
-
-        # Which features were chosen from the best model?
-        try:
-            best_mm, mm_feats = return_linear_terms(**mm_dict, df=lm_train_df)
-        except:
-            best_mm = None
-            mm_feats = []
+        mm_out = fit_mixed(o, train_df, holdout_df, train_dict, holdout_dict)
+        if mm_out["status"] != "ok":
+            print(f"Mixed LM {o}: {mm_out['status']}")
         output_df.loc[
             (output_df["model"] == "mixed_lm") & (output_df["output"] == o),
-                "features"
-            ] = ",".join(mm_feats) if isinstance(mm_feats, list) else mm_feats
-        
-        # KL-divergence and MSE for both training and holdout set
-        mm_train_kl, mm_train_mse = np.nan, np.nan
-        mm_holdout_kl, mm_holdout_mse = np.nan, np.nan
-        try:
-            mm_train_hat = np.exp(get_mixed_preds(best_mm, lm_train_df))
-        except AttributeError:
-            mm_train_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=train_df.shape[0]
-            )
-        mm_train_kl = calc_kl_all(
-            n=train_dict[o]["n"],
-            p=train_dict[o]["p"],
-            x=lm_train_df[input_names],
-            y=train_df[o].values,
-            est_m=best_mm,
-            m_type="mixed",
-            log_y=True,
-            y_pred=mm_train_hat,
-            y_std=train_df[o].std()
-        )
-        mm_train_mse = mean_squared_error(
-            y_true=train_df[o],
-            y_pred=mm_train_hat
-        )
-        output_df.loc[
-            (output_df["model"] == "mixed_lm") & (output_df["output"] == o),
-            ["train_kl", "train_mse"]
-        ] = mm_train_kl, mm_train_mse
-
-        try:
-            mm_holdout_hat = np.exp(get_mixed_preds(best_mm, lm_holdout_df))
-        except AttributeError:
-            mm_holdout_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=holdout_df.shape[0]
-            )
-        mm_holdout_kl = calc_kl_all(
-            n=holdout_dict[o]["n"],
-            p=holdout_dict[o]["p"],
-            x=lm_holdout_df[input_names],
-            y=holdout_df[o].values,
-            est_m=best_mm,
-            m_type="mixed",
-            log_y=True,
-            y_pred=mm_holdout_hat,
-            y_std=train_df[o].std()
-        )
-        mm_holdout_mse = mean_squared_error(
-            y_true=holdout_df[o],
-            y_pred=mm_holdout_hat
-        )
-        output_df.loc[
-            (output_df["model"] == "mixed_lm") & (output_df["output"] == o),
-            ["holdout_kl", "holdout_mse"]
-        ] = mm_holdout_kl, mm_holdout_mse
-
-        # if o == "y4":
-        #     return {
-        #         "model": best_mm,
-        #         "dict_params": holdout_dict[o],
-        #         "x": lm_holdout_df[input_names],
-        #         "y": holdout_df[o]
-        #     }
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
+        ] = [mm_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
 
     end_time = time.time()
     print(f"Mixed LM time: {end_time - start_time}")

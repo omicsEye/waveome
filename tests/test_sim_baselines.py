@@ -1,5 +1,5 @@
-"""The simulation's NB GLM and GAM baselines select terms, and their refit is
-checked.
+"""The simulation's NB GLM, GAM and mixed-model baselines select terms, and
+their refit is checked.
 
 The sweep's original GLM (per-unit effects, id x time, id x treat) had more
 columns than rank, so it never produced standard errors and never selected
@@ -19,7 +19,13 @@ anything; its GAM could not test treat or treat x time. Checked here:
      dispersion grid reaches the sweep's lowest, 0.5;
   7. an all-zero training outcome is "no_fit", and a Wald test returning
      NaN is "wald_failed";
-  8. sim_baseline_refit.py refits finished cells, marks a cell whose stored
+  8. the mixed model (fit_mixed): its candidates are fit by ML, with no
+     random slope on treat, its likelihood-ratio tests return p-values, its
+     refit keeps the chosen random effects, it calls a treat-specific time
+     slope as time*treat, its predictions add each unit's random effects (as
+     statsmodels' fitted values do; 0 and a wider SD for an unseen unit),
+     and a one-arm cell drops treat instead of failing;
+  9. sim_baseline_refit.py refits finished cells, marks a cell whose stored
      value does not match its regenerated data as unverified, and resumes
      without adding rows; sim_aggregate.py --baseline-refit then uses only
      verified rows.
@@ -212,6 +218,68 @@ def check_failed_fits():
     print("[ok] an all-zero outcome is no_fit; a NaN Wald test is wald_failed")
 
 
+def check_mixed():
+    from types import SimpleNamespace
+    from scipy.stats import chi2
+    # A p-value, not the chi-square density
+    big, small = SimpleNamespace(llf=-100.0, params=[0] * 5), SimpleNamespace(llf=-103.0, params=[0] * 4)
+    assert np.isclose(h.test_ll(big, small), chi2.sf(6.0, 1))
+
+    tr, ho, td, hd = nb_data(n_units=40, rate=8)
+    d = tr.assign(y1=np.log(tr.y1 + 1)).astype({"id": str})
+    mods = h.fit_mixed_models(d, out_var="y1")
+    for name in ["m_intercept", "m_time"]:
+        m = mods[name]
+        assert m.method == "ML", (name, m.method)
+        # Each unit's random effects, as in statsmodels' conditional fit
+        assert np.allclose(h.get_mixed_preds(m, d), m.fittedvalues), name
+        # A unit the fit did not see: fixed effects only, and a wider SD
+        new = d.iloc[:5].assign(id="unseen")
+        assert np.allclose(h.get_mixed_preds(m, new), m.predict(new)), name
+        assert (h.mixed_pred_sd(m, new) > np.sqrt(m.scale)).all(), name
+
+    # The refit keeps the random effects of the model the tests chose. With a
+    # unit intercept and no slopes, the intercept-only model is chosen; the
+    # refit once added the better single slope anyway (7 of these 8 seeds)
+    names = {"id": "id", "time": "id*time"}
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        d = pd.DataFrame({"id": np.repeat(np.arange(40), 8),
+                          "treat": np.repeat(rng.integers(0, 2, 40), 8).astype(float),
+                          "time": rng.uniform(-1.5, 1.5, 320)})
+        d["y1"] = rng.normal(0, 1, 40)[d.id] + rng.normal(0, 0.5, len(d))
+        d = d.astype({"id": str})
+        best, feats = h.return_linear_terms(**h.fit_mixed_models(d, out_var="y1"), df=d)
+        res = [names[n] for n in best.cov_re.index] if hasattr(best, "cov_re") else []
+        assert set(res) == {f for f in feats if f.startswith("id")} == {"id"}, (seed, feats, res)
+
+    # No random slope on treat (constant within units); a treat-specific
+    # time slope is called as the time*treat fixed effect
+    rng = np.random.default_rng(9102)
+    d = pd.DataFrame({"id": np.repeat(np.arange(40), 8),
+                      "treat": np.repeat(rng.integers(0, 2, 40), 8).astype(float),
+                      "time": rng.uniform(-1.5, 1.5, 320)})
+    d["y1"] = rng.normal(0, 0.5, 40)[d.id] + 0.8 * d.treat * d.time + rng.normal(0, 0.5, len(d))
+    d = d.astype({"id": str})
+    mods = h.fit_mixed_models(d, out_var="y1")
+    assert set(mods) == {"m_time", "m_intercept", "m_fe"}, list(mods)
+    assert all("treat" not in m.cov_re.index for m in mods.values() if hasattr(m, "cov_re"))
+    best, feats = h.return_linear_terms(**mods, df=d)
+    assert "time*treat" in feats and not any("id*treat" in f for f in feats), feats
+
+    # Scored on the count scale, with finite KL and MSE; a one-arm cell
+    # drops treat
+    for kw in [{}, {"all_control": True, "time_effect": 0}]:
+        tr, ho, td, hd = nb_data(**kw)
+        out = h.fit_mixed("y1", tr, ho, td, hd)
+        assert out["status"] == "ok", (kw, out)
+        assert np.isfinite([out[k] for k in ["train_kl", "holdout_kl", "train_mse", "holdout_mse"]]).all(), out
+        if kw:
+            assert "treat" not in out["features"], out
+    print("[ok] the mixed model: ML fits, no treat slope, LRT p-values, the chosen random "
+          "effects, time*treat, predictions with each unit's random effects, one-arm cells")
+
+
 def write_cell(cells, run_id, stored_kl, n_train):
     met = pd.DataFrame([dict(model=m, output=o, features="", train_kl=0.1, holdout_kl=0.1,
                              train_mse=1.0, holdout_mse=1.0)
@@ -274,6 +342,7 @@ def main():
     check_gam_sparse_units()
     check_kl_dispersion()
     check_failed_fits()
+    check_mixed()
     check_refit_end_to_end()
     print("\nall checks passed")
 
