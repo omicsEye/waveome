@@ -1,4 +1,4 @@
-"""The simulation's NB GLM, GAM and mixed-model baselines select terms, and
+"""The simulation's baselines select terms and are scored on one scale, and
 their refit is checked.
 
 The sweep's original GLM (per-unit effects, id x time, id x treat) had more
@@ -25,7 +25,12 @@ anything; its GAM could not test treat or treat x time. Checked here:
      slope as time*treat, its predictions add each unit's random effects (as
      statsmodels' fitted values do; 0 and a wider SD for an unseen unit),
      and a one-arm cell drops treat instead of failing;
-  9. sim_baseline_refit.py refits finished cells, marks a cell whose stored
+  9. lasso and ARD (models of log(y + 1)) score KL on the count scale with
+     their own SD (the lasso's training residual SD; the GP's predictive
+     SD) and MSE with their mean count, and NB-ARD's MSE uses its
+     predictive mean count, on the shared lm_design (no unit x unit
+     columns);
+ 10. sim_baseline_refit.py refits finished cells, marks a cell whose stored
      value does not match its regenerated data as unverified, and resumes
      without adding rows; sim_aggregate.py --baseline-refit then uses only
      verified rows.
@@ -280,6 +285,51 @@ def check_mixed():
           "effects, time*treat, predictions with each unit's random effects, one-arm cells")
 
 
+def check_lasso_ard():
+    tr, ho, td, hd = nb_data()
+    design = h.lm_design(tr, ho)
+    x_train, x_holdout, names = design
+    assert x_train.shape[1] == x_holdout.shape[1] == len(names)
+    assert not any(n.count("id_") > 1 for n in names) and "treat time" in names
+    assert np.allclose(x_train.mean(axis=0), 0, atol=1e-8)
+
+    kl = h.calc_kl_log_normal
+    for fit, const_sd in [(h.fit_lasso, True), (h.fit_ard, False)]:
+        seen = []
+        h.calc_kl_log_normal = lambda *a: seen.append(a) or kl(*a)
+        try:
+            out = fit("y1", tr, ho, td, hd, design)
+        finally:
+            h.calc_kl_log_normal = kl
+        assert out["status"] == "ok", out
+        feats = set(out["features"].split(","))
+        assert "treat*time" in feats and not any("_" in f for f in feats), feats
+        # Holdout: KL from the model's own mean and SD, MSE from its mean count
+        n, p, y, mu, sd = seen[1]
+        assert len(seen) == 2 and np.allclose(y, ho.y1) and (sd > 0).all()
+        assert (np.ptp(sd) == 0) == const_sd, fit.__name__
+        assert np.isclose(out["holdout_mse"], np.mean((y - h.log_normal_count_mean(mu, sd)) ** 2))
+        assert 0 < out["holdout_kl"] < 5, out
+        if const_sd:
+            # The lasso's SD is its training residual SD, for holdout rows too
+            from sklearn.linear_model import LassoCV
+            z = np.log(tr.y1.to_numpy() + 1)
+            resid_sd = np.std(z - LassoCV().fit(x_train, z).predict(x_train)) + 1e-6
+            assert np.allclose(seen[0][4], resid_sd) and np.allclose(sd, resid_sd)
+
+    models, fit_model = [], h.fit_nb_ard
+    h.fit_nb_ard = lambda *a: models.append(fit_model(*a)) or models[-1]
+    try:
+        out = h.fit_nb_ard_baseline("y1", tr, ho, td, hd, design, random_seed=3)
+    finally:
+        h.fit_nb_ard = fit_model
+    hat = models[0].predict_y(x_holdout)[0].numpy().ravel()
+    assert np.isclose(out["holdout_mse"], np.mean((ho.y1.to_numpy() - hat) ** 2)), out
+    assert np.isfinite(out["holdout_kl"]) and out["status"] == "ok", out
+    print("[ok] lasso and ARD scored on the count scale with their own SD and mean count; "
+          "NB-ARD's MSE from its predictive mean")
+
+
 def write_cell(cells, run_id, stored_kl, n_train):
     met = pd.DataFrame([dict(model=m, output=o, features="", train_kl=0.1, holdout_kl=0.1,
                              train_mse=1.0, holdout_mse=1.0)
@@ -343,6 +393,7 @@ def main():
     check_kl_dispersion()
     check_failed_fits()
     check_mixed()
+    check_lasso_ard()
     check_refit_end_to_end()
     print("\nall checks passed")
 

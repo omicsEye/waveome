@@ -617,6 +617,161 @@ def fit_nb_ard(x, y, inducing, train_inducing):
         pass
     return model
 
+
+def lm_design(train_df, holdout_df):
+    """The lasso / ARD / NB-ARD design: unit dummies, treat and time, and
+    their pairwise interactions except unit x unit, standardized on the
+    training rows. Returns the training and holdout matrices and the column
+    names. (Built once per cell and passed to the fits: the unit x unit
+    interactions are formed before they are dropped, which is most of the
+    cost at 500 units.)"""
+    ohe = OneHotEncoder(handle_unknown="ignore", drop="first", sparse_output=False)
+    pf = PolynomialFeatures(include_bias=False, interaction_only=True)
+    ss = StandardScaler()
+
+    def dummies(df, fit):
+        ids = df[["id"]].astype(str)
+        return pd.DataFrame(
+            ohe.fit_transform(ids) if fit else ohe.transform(ids),
+            columns=ohe.get_feature_names_out()
+        ).assign(treat=df["treat"].values, time=df["time"].values)
+
+    x_train = ss.fit_transform(pf.fit_transform(dummies(train_df, True)))
+    x_holdout = ss.transform(pf.transform(dummies(holdout_df, False)))
+    # Get rid of id x id interactions
+    col_flags = np.array([x.count("id_") < 2 for x in pf.get_feature_names_out()])
+    return x_train[:, col_flags], x_holdout[:, col_flags], pf.get_feature_names_out()[col_flags]
+
+
+def design_terms(names):
+    """Design columns to terms: unit dummies (id_3.0, or id_3 for integer
+    ids) become id, products use *."""
+    return [re.sub(" ", "*", y) for y in set(re.sub(r"_\d+(?:\.0)?", "", x) for x in names)]
+
+
+def _score_log_normal(o, part_data, mu_sd):
+    """KL on the count scale and MSE of the mean count, for a Gaussian model
+    of log(y + 1): {part}_kl and {part}_mse for each (part, df, true)."""
+    out = {}
+    for part, df, true in part_data:
+        mu, sd = mu_sd(part, df)
+        y = df[o].to_numpy(dtype=float)
+        out[f"{part}_kl"] = calc_kl_log_normal(true[o]["n"], true[o]["p"], y, mu, sd)
+        out[f"{part}_mse"] = float(np.mean((y - log_normal_count_mean(mu, sd)) ** 2))
+    return out
+
+
+def fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
+    """Lasso (LassoCV) of log(y + 1) for outcome `o` on the lm_design
+    columns; features are the terms with |coefficient| > 0.01.
+
+    Scored on the count scale like the NB methods: the model is a Normal of
+    log(y + 1) with the lasso's prediction as mean and its training
+    residual SD, and the KL uses each count's probability under it
+    (calc_kl_log_normal); the MSE uses its mean count. (The KL once used a
+    density of log(y + 1), with the SD of the residuals being scored.)
+
+    Returns the features, train/holdout KL and MSE, and a status: "ok" or
+    "no_fit" (LassoCV failed; the training mean and SD of log(y + 1)).
+    """
+    x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
+    z = np.log(train_df[o].to_numpy(dtype=float) + 1)
+    try:
+        lcv = LassoCV().fit(x_train, z)
+    except Exception:
+        lcv = None
+    if lcv is None:
+        status, features = "no_fit", []
+        sd = np.std(z)
+    else:
+        status = "ok"
+        features = design_terms(names[np.abs(lcv.coef_) > 0.01])
+        sd = np.std(z - lcv.predict(x_train)) + 1e-6
+    x = {"train": x_train, "holdout": x_holdout}
+
+    def mu_sd(part, df):
+        mu = np.full(len(df), z.mean()) if lcv is None else lcv.predict(x[part])
+        return mu, np.full(len(df), sd)
+
+    return {"features": ",".join(features), "status": status, **_score_log_normal(
+        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], mu_sd)}
+
+
+def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
+    """Exact GP regression of log(y + 1) for outcome `o` with an ARD squared
+    exponential kernel on the lm_design columns; features are the terms
+    whose lengthscale is in (0.01, 6).
+
+    Scored on the count scale like the NB methods: the KL uses each count's
+    probability under the GP's predictive Normal of log(y + 1) (mean and
+    variance from predict_y, calc_kl_log_normal), and the MSE uses its mean
+    count. (The KL once used the predictive density of log(y + 1), and the
+    MSE exp of the predictive mean, the median of y + 1.)
+
+    Returns the features, train/holdout KL and MSE, and a status: "ok" or
+    "no_fit" (non-finite predictions; the training mean and SD of
+    log(y + 1)).
+    """
+    x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
+    z = np.log(train_df[o].to_numpy(dtype=float) + 1)
+    gp = gpflow.models.GPR(
+        data=(
+            tf.convert_to_tensor(x_train, dtype=tf.dtypes.double),
+            tf.convert_to_tensor(z.reshape(-1, 1), dtype=tf.dtypes.double)
+        ),
+        kernel=gpflow.kernels.SquaredExponential(
+            lengthscales=ard_initial_lengthscales(x_train)
+        ),
+    )
+    try:
+        gpflow.optimizers.Scipy().minimize(gp.training_loss, gp.trainable_variables)
+    except Exception:
+        pass  # as before: keep the hyperparameters reached
+    ls = gp.kernel.lengthscales.numpy()
+    features = design_terms(names[(ls < 6) & (ls > 0.01)])
+
+    pred = {}
+    for part, x in [("train", x_train), ("holdout", x_holdout)]:
+        m, v = gp.predict_y(x)
+        pred[part] = (m.numpy().ravel(), np.sqrt(v.numpy().ravel()))
+    status = "ok" if all(np.isfinite(np.r_[m, sd]).all() for m, sd in pred.values()) else "no_fit"
+
+    def mu_sd(part, df):
+        if status == "no_fit":
+            return np.full(len(df), z.mean()), np.full(len(df), np.std(z))
+        return pred[part]
+
+    return {"features": ",".join(features), "status": status, **_score_log_normal(
+        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], mu_sd)}
+
+
+def fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict, design=None,
+                        random_seed=0):
+    """NB-ARD for outcome `o` (fit_nb_ard: sparse variational GP, ARD kernel
+    on the lm_design columns, NB likelihood; inducing points from
+    nb_ard_inducing_points with the cell's seed); features are the terms
+    whose lengthscale is in (0.01, 6).
+
+    The KL is calc_kl_all's, from the model's predictive count pmf. The MSE
+    uses the predictive mean count (predict_y, the same point prediction as
+    waveome's). (It once used exp of that mean, an exponentiated count.)
+
+    Returns the features, train/holdout KL and MSE, and status "ok".
+    """
+    x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
+    inducing, train_inducing = nb_ard_inducing_points(x_train, random_seed)
+    model = fit_nb_ard(x_train, train_df[o].values, inducing, train_inducing)
+    ls = model.kernel.lengthscales.numpy()
+    out = {"features": ",".join(design_terms(names[(ls < 6) & (ls > 0.01)])), "status": "ok"}
+    for part, df, x, true in [("train", train_df, x_train, train_dict),
+                              ("holdout", holdout_df, x_holdout, holdout_dict)]:
+        hat = model.predict_y(x)[0].numpy().ravel()
+        hat[~np.isfinite(hat)] = train_df[o].mean()
+        out[f"{part}_kl"] = calc_kl_all(
+            n=true[o]["n"], p=true[o]["p"], x=x, y=df[o], est_m=model, m_type="gp")
+        out[f"{part}_mse"] = float(np.mean((df[o].to_numpy(dtype=float) - hat) ** 2))
+    return out
+
 # Wrap everything in a large function
 @ignore_warnings(category=ConvergenceWarning)
 class StageResources:
@@ -953,27 +1108,6 @@ def run_simulation(
         print("Simulating data failed!")
         return pd.DataFrame(), None, None
 
-    # Also make transformations for Gaussian output models
-    lm_train_df = (
-        train_df
-        .assign(
-            y1=lambda x: np.log(x["y1"] + 1),
-            y2=lambda x: np.log(x["y2"] + 1),
-            y3=lambda x: np.log(x["y3"] + 1),
-            y4=lambda x: np.log(x["y4"] + 1),
-        ).astype({"id": str})
-    )
-
-    lm_holdout_df = (
-        holdout_df
-        .assign(
-            y1=lambda x: np.log(x["y1"] + 1),
-            y2=lambda x: np.log(x["y2"] + 1),
-            y3=lambda x: np.log(x["y3"] + 1),
-            y4=lambda x: np.log(x["y4"] + 1),
-        ).astype({"id": str})
-    )
-
     # Get the full list of IDs
 
     # Track timing for each model
@@ -1215,123 +1349,16 @@ def run_simulation(
     # Then perform LASSO #
     ######################
     print("LASSO")
-    # Preprocessing
-    ohe = OneHotEncoder(handle_unknown="ignore", drop="first", sparse_output=False)
-    pf = PolynomialFeatures(include_bias=False, interaction_only=True)
-    ss = StandardScaler()
-    lm_train_X_dummies = pd.DataFrame(
-        ohe.fit_transform(lm_train_df[["id"]]),
-        columns=ohe.get_feature_names_out()
-    ).assign(
-        treat = lm_train_df["treat"].values,
-        time = lm_train_df["time"].values
-    )
-    lm_train_X_dummies_int = pf.fit_transform(lm_train_X_dummies)
-    lm_train_X_dummies_int_scaled = ss.fit_transform(lm_train_X_dummies_int)
-
-    # Get rid of id x id interactions
-    col_flags = np.array([x.count("id_") < 2 for x in pf.get_feature_names_out()])
-    lm_train_X_dummies_int_scaled = lm_train_X_dummies_int_scaled[:, col_flags]
-
-    # Do same for holdout set
-    lm_holdout_X_dummies = pd.DataFrame(
-        ohe.transform(lm_holdout_df[["id"]]),
-        columns=ohe.get_feature_names_out()
-    ).assign(
-        treat = lm_holdout_df["treat"].values,
-        time = lm_holdout_df["time"].values
-    )
-    lm_holdout_X_dummies_int = pf.transform(lm_holdout_X_dummies)
-    lm_holdout_X_dummies_int_scaled = ss.transform(lm_holdout_X_dummies_int)
-    lm_holdout_X_dummies_int_scaled = lm_holdout_X_dummies_int_scaled[:, col_flags]
-
-
-    # Finally train model for each outcome
+    # The design matrix lasso, ARD and NB-ARD share
+    design = lm_design(train_df, holdout_df)
     for o in output_names:
-        try:
-            lcv = LassoCV()
-            lcv.fit(
-                lm_train_X_dummies_int_scaled,
-                lm_train_df[o]
-            )
-        except:
-            lcv = None
-        
-        if lcv is not None:
-            # Get features that have at least some coefficient value
-            non_zero_features = pf.get_feature_names_out()[col_flags][np.abs(lcv.coef_) > 0.01]
-            # non_zero_features[np.array(["time" in x for x in non_zero_features])]
-
-            # Transform output to be similar to other models
-            lasso_feats = [re.sub(" ", "*", y) for y in set(
-                    [re.sub("\_\d+\.0", "", x) for x in non_zero_features]
-                )]
-            output_df.loc[
-                (output_df["model"] == "lasso") & (output_df["output"] == o),
-                    "features"
-            ] = ",".join(lasso_feats) if isinstance(lasso_feats, list) else lasso_feats
-
-        # Calculate and store training KL and MSE
-        lasso_train_kl, lasso_train_mse = np.nan, np.nan
-        lasso_holdout_kl, lasso_holdout_mse = np.nan, np.nan
-
-        # Calculate and store training KL and MSE
-        try:
-            lasso_train_hat = np.exp(
-                lcv.predict(lm_train_X_dummies_int_scaled)
-            )
-        except AttributeError:
-            lasso_train_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=train_df.shape[0]
-            )
-        lasso_train_kl = calc_kl_all(
-            n=train_dict[o]["n"],
-            p=train_dict[o]["p"],
-            x=lm_train_X_dummies_int_scaled,
-            y=train_df[o],
-            est_m=lcv,
-            m_type="lasso",
-            log_y=True,
-            y_pred=np.log(lasso_train_hat)
-        )
-        lasso_train_mse = mean_squared_error(
-            y_true=train_df[o],
-            y_pred=lasso_train_hat
-        )
+        lasso_out = fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design)
+        if lasso_out["status"] != "ok":
+            print(f"LASSO {o}: {lasso_out['status']}")
         output_df.loc[
             (output_df["model"] == "lasso") & (output_df["output"] == o),
-            ["train_kl", "train_mse"]
-        ] = lasso_train_kl, lasso_train_mse
-
-        # Calculate and store holdout KL and MSE
-        try:
-            lasso_holdout_hat = np.exp(
-              lcv.predict(lm_holdout_X_dummies_int_scaled)
-            )
-        except AttributeError:
-            lasso_holdout_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=holdout_df.shape[0]
-            )
-        lasso_holdout_kl = calc_kl_all(
-            n=holdout_dict[o]["n"],
-            p=holdout_dict[o]["p"],
-            x=lm_holdout_X_dummies_int_scaled,
-            y=holdout_df[o],
-            est_m=lcv,
-            m_type="lasso",
-            log_y=True,
-            y_pred=np.log(lasso_holdout_hat)
-        )
-        lasso_holdout_mse = mean_squared_error(
-            y_true=holdout_df[o],
-            y_pred=lasso_holdout_hat
-        )
-        output_df.loc[
-            (output_df["model"] == "lasso") & (output_df["output"] == o),
-            ["holdout_kl", "holdout_mse"]
-        ] = lasso_holdout_kl, lasso_holdout_mse
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
+        ] = [lasso_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
 
     end_time = time.time()
     print(f"LASSO time: {end_time - start_time}")
@@ -1343,117 +1370,13 @@ def run_simulation(
     #######################
     print("GP-ARD")
     for o in output_names:
-
-        # Fit model
-        gp_ard = gpflow.models.GPR(
-            data=(
-                tf.convert_to_tensor(lm_train_X_dummies_int_scaled, dtype=tf.dtypes.double),
-                tf.convert_to_tensor(lm_train_df[o].values.reshape(-1, 1), dtype=tf.dtypes.double)
-            ),
-            kernel=gpflow.kernels.SquaredExponential(
-                lengthscales=ard_initial_lengthscales(lm_train_X_dummies_int_scaled)
-            ),
-        )
-
-        # Optimize hyperparameters
-        try:
-            gpflow.optimizers.Scipy().minimize(
-                gp_ard.training_loss,
-                gp_ard.trainable_variables
-            )
-        except:
-            pass
-
-        # Get features that have a low lengthscale value
-        # (i.e. smaller than +/- 3 [or 6] given standardization)
-        non_zero_features_ard = (
-            pf.get_feature_names_out()
-            [col_flags]
-            [(gp_ard.kernel.lengthscales < 6) & (gp_ard.kernel.lengthscales > 0.01)]
-        )
-        ard_feats = [
-            re.sub(" ", "*", y) for y in set(
-                [re.sub("\_\d+\.0", "", x) for x in non_zero_features_ard]
-            )]
-
+        ard_out = fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design)
+        if ard_out["status"] != "ok":
+            print(f"GP-ARD {o}: {ard_out['status']}")
         output_df.loc[
             (output_df["model"] == "ard") & (output_df["output"] == o),
-                "features"
-        ] = ",".join(ard_feats) if isinstance(ard_feats, list) else ard_feats
-
-
-        ard_train_kl, ard_train_mse = np.nan, np.nan
-        ard_holdout_kl, ard_holdout_mse = np.nan, np.nan
-
-        # KL-divergence and MSE for training set
-        try:
-            ard_train_hat = np.exp(
-                gp_ard.predict_y(lm_train_X_dummies_int_scaled)[0]
-            ).flatten()
-        except AttributeError:
-            ard_train_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=train_df.shape[0]
-            )
-        ard_train_hat[np.isnan(ard_train_hat)] = train_df[o].mean()
-        ard_train_hat[np.isinf(ard_train_hat)] = train_df[o].mean()
-
-        ard_train_kl = calc_kl_all(
-            n=train_dict[o]["n"],
-            p=train_dict[o]["p"],
-            x=lm_train_X_dummies_int_scaled,
-            y=train_df[o],
-            est_m=gp_ard,
-            m_type="gp",
-            log_y=True
-        )
-
-        ard_train_mse = mean_squared_error(
-            y_true=train_df[o],
-            y_pred=ard_train_hat
-        )
-        output_df.loc[
-            (output_df["model"] == "ard") & (output_df["output"] == o),
-            ["train_kl", "train_mse"]
-        ] = ard_train_kl, ard_train_mse
-
-        # KL-divergence and MSE for holdout set
-        try:
-            ard_holdout_hat = np.exp(
-                gp_ard.predict_y(lm_holdout_X_dummies_int_scaled)[0]
-            ).flatten()
-        except AttributeError:
-            ard_holdout_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=holdout_df.shape[0]
-            )
-        ard_holdout_hat[np.isnan(ard_holdout_hat)] = train_df[o].mean()
-        ard_holdout_hat[np.isinf(ard_holdout_hat)] = train_df[o].mean()
-        ard_holdout_kl = calc_kl_all(
-            n=holdout_dict[o]["n"],
-            p=holdout_dict[o]["p"],
-            x=lm_holdout_X_dummies_int_scaled,
-            y=holdout_df[o],
-            est_m=gp_ard,
-            m_type="gp",
-            log_y=True
-        )
-        ard_holdout_mse = mean_squared_error(
-            y_true=holdout_df[o],
-            y_pred=ard_holdout_hat
-        )
-        output_df.loc[
-            (output_df["model"] == "ard") & (output_df["output"] == o),
-            ["holdout_kl", "holdout_mse"]
-        ] = ard_holdout_kl, ard_holdout_mse
-
-        # if o == "y4" and random_seed == 2:
-        #     return {
-        #         "model": gp_ard,
-        #         "dict_params": train_dict[o],
-        #         "x": lm_train_X_dummies_int_scaled,
-        #         "y": train_df[o]
-        #     }
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
+        ] = [ard_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
 
     end_time = time.time()
     print(f"ARD time: {end_time - start_time}")
@@ -1464,102 +1387,13 @@ def run_simulation(
     # Then perform GP-ARD-NB #
     ##########################
     print("NB-ARD")
-    nb_ard_inducing, nb_ard_train_inducing = nb_ard_inducing_points(
-        lm_train_X_dummies_int_scaled, random_seed
-    )
     for o in output_names:
-
-        # Fit model
-        gp_ard_nb = fit_nb_ard(
-            lm_train_X_dummies_int_scaled,
-            train_df[o].values,
-            nb_ard_inducing,
-            nb_ard_train_inducing
-        )
-
-        # Get features that have a low lengthscale value
-        # (i.e. smaller than +/- 3 or 6 given standardization)
-        non_zero_features_ard_nb = (
-            pf.get_feature_names_out()
-            [col_flags]
-            [(gp_ard_nb.kernel.lengthscales < 6) & (gp_ard_nb.kernel.lengthscales > 0.01)]
-        )
-        ard_nb_feats = [
-            re.sub(" ", "*", y) for y in set(
-                [re.sub("\_\d+\.0", "", x) for x in non_zero_features_ard_nb]
-            )]
-
+        nb_ard_out = fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict,
+                                         design, random_seed)
         output_df.loc[
             (output_df["model"] == "nb_ard") & (output_df["output"] == o),
-                "features"
-        ] = ",".join(ard_nb_feats) if isinstance(ard_nb_feats, list) else ard_nb_feats
-
-        # KL-divergence and MSE for training set
-        try:
-            nb_ard_train_hat = np.exp(
-                gp_ard_nb.predict_y(lm_train_X_dummies_int_scaled)[0]
-            ).flatten()
-        except AttributeError:
-            nb_ard_train_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=train_df.shape[0]
-            )
-        nb_ard_train_hat[np.isnan(nb_ard_train_hat)] = train_df[o].mean()
-        nb_ard_train_hat[np.isinf(nb_ard_train_hat)] = train_df[o].mean()
-        ard_nb_train_kl = calc_kl_all(
-            n=train_dict[o]["n"],
-            p=train_dict[o]["p"],
-            x=lm_train_X_dummies_int_scaled,
-            y=train_df[o],
-            est_m=gp_ard_nb,
-            m_type="gp",
-        )
-        ard_nb_train_mse = mean_squared_error(
-            y_true=train_df[o],
-            y_pred=nb_ard_train_hat
-        )
-        output_df.loc[
-            (output_df["model"] == "nb_ard") & (output_df["output"] == o),
-            ["train_kl", "train_mse"]
-        ] = ard_nb_train_kl, ard_nb_train_mse
-
-        # KL-divergence and MSE for holdout set
-        try:
-            nb_ard_holdout_hat = np.exp(
-                gp_ard_nb.predict_y(lm_holdout_X_dummies_int_scaled)[0]
-            ).flatten()
-        except AttributeError:
-            nb_ard_holdout_hat = np.repeat(
-                train_df[o].mean(),
-                repeats=holdout_df.shape[0]
-            )
-        nb_ard_holdout_hat[np.isnan(nb_ard_holdout_hat)] = train_df[o].mean()
-        nb_ard_holdout_hat[np.isinf(nb_ard_holdout_hat)] = train_df[o].mean()
-        ard_nb_holdout_kl = calc_kl_all(
-            n=holdout_dict[o]["n"],
-            p=holdout_dict[o]["p"],
-            x=lm_holdout_X_dummies_int_scaled,
-            y=holdout_df[o],
-            est_m=gp_ard_nb,
-            m_type="gp"
-        )
-        ard_nb_holdout_mse = mean_squared_error(
-            y_true=holdout_df[o],
-            y_pred=nb_ard_holdout_hat
-        )
-        output_df.loc[
-            (output_df["model"] == "nb_ard") & (output_df["output"] == o),
-            ["holdout_kl", "holdout_mse"]
-        ] = ard_nb_holdout_kl, ard_nb_holdout_mse
-
-        # if o == "y4":
-        #     return {
-        #         "model": gp_ard_nb,
-        #         "dict_params": holdout_dict[o],
-        #         "x": lm_holdout_X_dummies_int_scaled,
-        #         "y": holdout_df[o],
-        #         "holdout_hat": nb_ard_holdout_hat
-        #     }
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
+        ] = [nb_ard_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
 
     end_time = time.time()
     print(f"NB-ARD time: {end_time - start_time}")
