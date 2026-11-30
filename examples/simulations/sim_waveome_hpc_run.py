@@ -111,7 +111,6 @@ def sim_data(
     # Set random seed
     if random_seed is not None:
         np.random.seed(random_seed)
-
     # Assign treatment group to each unit
     #treat_group = np.repeat([0,1], num_units/2)
     prob_treat = np.random.beta(a=1, b=1)
@@ -641,9 +640,10 @@ def fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict):
     freedom. (With few units, clustered tests still reject a null term more
     often than 5%: ~12-17% at 10 units and ~7% at 40, against 15-20% and
     ~8% with normal-theory tests.) A term that does not vary in the training
-    data (every unit in one arm) is left out. The dispersion is chosen from 1-10 by
-    log-likelihood, terms with Wald p < 0.05 are selected, and the model is
-    refit on them. The KL uses the chosen dispersion (1 when nothing fits).
+    data (every unit in one arm) is left out. The dispersion is chosen from
+    0.5 and 1-10 by log-likelihood, terms with Wald p < 0.05 are selected,
+    and the model is refit on them. The KL uses the chosen dispersion (1
+    when nothing fits).
 
     Returns the selected terms, train/holdout KL and MSE, and a status: "ok",
     "no_fit" (no dispersion fit; training-mean prediction) or "wald_failed"
@@ -661,7 +661,7 @@ def fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict):
         ).fit(cov_type="cluster", cov_kwds={"groups": train_df.id}, use_t=True)
 
     best, best_ll, best_alpha = None, -np.inf, None
-    for a in np.arange(start=1, stop=11):
+    for a in np.r_[0.5, 1:11]:
         try:
             m = fit("+".join(terms) or "1", a)
         except Exception:
@@ -674,8 +674,11 @@ def fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict):
         status = "no_fit"
     elif terms:
         try:
-            pvalue = best.wald_test_terms(scalar=True).table["pvalue"]
+            pvalue = best.wald_test_terms(scalar=True).table["pvalue"][terms]
         except Exception:
+            pvalue = None
+        # A NaN p-value (a term the data cannot inform) is a failed test too
+        if pvalue is None or pvalue.isna().any():
             status = "wald_failed"
         else:
             selected = [t for t in terms if pvalue[t] < 0.05]
@@ -722,9 +725,9 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
     zero carry no information on time and are left out of the fit; they
     predict ~0. A holdout unit without training rows gets the mean fitted
     intercept, and holdout times are clipped to the training range (the
-    spline's knots). The dispersion is chosen from 1-10 by log-likelihood,
-    the time spline and time:treat are tested jointly (Wald, p < 0.05), and
-    the model is refit on the selected terms. The KL uses the chosen
+    spline's knots). The dispersion is chosen from 0.5 and 1-10 by
+    log-likelihood, the time spline and time:treat are tested jointly (Wald,
+    p < 0.05), and the model is refit on the selected terms. The KL uses the chosen
     dispersion (1 when nothing fits).
 
     Returns the selected terms, train/holdout KL and MSE, and a status: "ok",
@@ -744,7 +747,7 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
         ).fit()
 
     best, best_ll, best_alpha = None, -np.inf, None
-    for a in np.arange(start=1, stop=11):
+    for a in np.r_[0.5, 1:11]:
         if fit_df.empty:
             break
         try:
@@ -759,11 +762,15 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
         status = "no_fit"
     else:
         try:
-            pvalue = best.wald_test_terms(scalar=True).table["pvalue"]
-            selected = [t for t in terms if pvalue[t] < 0.05]
+            pvalue = best.wald_test_terms(scalar=True).table["pvalue"][terms]
         except Exception:
+            pvalue = None
+        # A NaN p-value (e.g. the spline when one unit has nonzero counts) is
+        # a failed test too
+        if pvalue is None or pvalue.isna().any():
             status = "wald_failed"
         else:
+            selected = [t for t in terms if pvalue[t] < 0.05]
             features = ["time" if t == spline else t.replace(":", "*") for t in selected]
             if selected != terms:
                 try:

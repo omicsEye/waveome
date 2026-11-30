@@ -14,8 +14,11 @@ anything; its GAM could not test treat or treat x time. Checked here:
      instead of failing;
   5. the GAM predicts a finite holdout KL for a unit whose training counts
      are all zero and for a unit with no training rows;
-  6. both score their KL with the dispersion they selected, not 1;
-  7. sim_baseline_refit.py refits finished cells, marks a cell whose stored
+  6. both score their KL with the dispersion they selected, not 1, and the
+     dispersion grid reaches the sweep's lowest, 0.5;
+  7. an all-zero training outcome is "no_fit", and a Wald test returning
+     NaN is "wald_failed";
+  8. sim_baseline_refit.py refits finished cells, marks a cell whose stored
      value does not match its regenerated data as unverified, and resumes
      without adding rows; sim_aggregate.py --baseline-refit then uses only
      verified rows.
@@ -160,6 +163,37 @@ def check_kl_dispersion():
         assert out["holdout_kl"] < at_one, (out["holdout_kl"], at_one)
         print(f"[ok] {fit.__name__} scores its KL at its selected dispersion "
               f"{seen[1]['alpha']} (holdout KL {out['holdout_kl']:.1f}, {at_one:.1f} at 1)")
+    # The grid reaches the sweep's lowest dispersion, 0.5 (the GAM's unit
+    # intercepts leave the dispersion to the counts; the GLM's dispersion
+    # also absorbs the unit effects it leaves out)
+    tr, ho, td, hd = nb_data(n_units=60, curve=0.6, alpha=0.5)
+    seen = []
+    h.calc_kl_all = lambda *a, **k: seen.append(k) or kl(*a, **k)
+    try:
+        out = h.fit_nb_gam("y1", tr, ho, td, hd)
+    finally:
+        h.calc_kl_all = kl
+    assert out["status"] == "ok" and seen[1]["alpha"] == 0.5, (out, seen[1]["alpha"])
+    print("[ok] fit_nb_gam selects dispersion 0.5 when the data have it")
+
+
+def check_failed_fits():
+    """A training outcome with no counts fits nothing ("no_fit"); a Wald test
+    that returns NaN fails ("wald_failed", nothing selected) rather than
+    passing as a fit that selected nothing. Both still give a finite KL."""
+    tr, ho, td, hd = nb_data()
+    tr = tr.assign(y1=0.0)
+    for fit in [h.fit_nb_glm, h.fit_nb_gam]:
+        out = fit("y1", tr, ho, td, hd)
+        assert out["status"] == "no_fit" and out["features"] == "", out
+        assert np.isfinite(out["holdout_kl"]), out
+    # A sweep cell in which one unit has nonzero y3 counts: the GAM's spline
+    # test returns NaN
+    _, tr, ho, td, hd = h.simulate_split(h.kern_out, 2, 10, 2.0, 10.0, 0)
+    out = h.fit_nb_gam("y3", tr, ho, td, hd)
+    assert out["status"] == "wald_failed" and out["features"] == "", out
+    assert np.isfinite(out["holdout_kl"]), out
+    print("[ok] an all-zero outcome is no_fit; a NaN Wald test is wald_failed")
 
 
 def write_cell(cells, run_id, stored_kl, n_train):
@@ -223,6 +257,7 @@ def main():
     check_one_arm()
     check_gam_sparse_units()
     check_kl_dispersion()
+    check_failed_fits()
     check_refit_end_to_end()
     print("\nall checks passed")
 
