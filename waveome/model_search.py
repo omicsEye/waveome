@@ -126,6 +126,10 @@ def _permutation_draw_remote(model, X, y, unit_ids, col, targets, seed):
         full.num_trainable_params = np.nan
         full.optimize_params(data=data, optimizer=optimizer)
         bic_full = _bic(full)
+        # Every component's statistic would be non-finite: fail the draw now
+        # (as below) rather than after refitting every reduced model
+        if not np.isfinite(bic_full):
+            return None, "non-finite BIC of the full refit"
 
         out = {}
         for idx in targets:
@@ -2145,8 +2149,23 @@ class GPSearch:
             prior = prior.dropna(
                 subset=["metabolite", "covariate", "draw", "log_bf"]
             ).reset_index(drop=True)
-            prior["draw"] = prior["draw"].astype(int)
             n_torn = n_raw - len(prior)
+            # A checkpoint written before non-finite draws failed (TODO A2)
+            # can hold inf. Drop those rows too: the partial-draw check below
+            # then re-queues their draws.
+            finite = np.isfinite(prior["log_bf"].astype(float))
+            n_nonfinite = int((~finite).sum())
+            prior = prior[finite].reset_index(drop=True)
+            prior["draw"] = prior["draw"].astype(int)
+            # A re-queued draw is appended whole, beside its rows already on
+            # disk, and would otherwise count twice on the next resume. A
+            # resumed draw is identical to the one it replaces: keep one row
+            # per component and draw.
+            n_kept = len(prior)
+            prior = prior.drop_duplicates(
+                ["metabolite", "covariate", "kernel_idx", "draw"], keep="last"
+            ).reset_index(drop=True)
+            n_dup = n_kept - len(prior)
             # Keep only the covariates being tested now. A checkpoint is
             # shared across runs, so it can hold covariates this call does not
             # target -- topping up one covariate from a full run is the normal
@@ -2165,10 +2184,13 @@ class GPSearch:
                 zip(prior["metabolite"], prior["covariate"], prior["draw"])
             )
             if verbose:
-                other = n_raw - n_torn - len(prior)
+                other = n_raw - n_torn - n_nonfinite - n_dup - len(prior)
                 print(f"resuming from {checkpoint_path}: {len(prior)} rows, "
                       f"{len(done_keys)} draws already complete"
                       + (f"; {n_torn} truncated row(s) dropped" if n_torn else "")
+                      + (f"; {n_nonfinite} non-finite row(s) dropped"
+                         if n_nonfinite else "")
+                      + (f"; {n_dup} duplicate row(s) dropped" if n_dup else "")
                       + (f"; {other} row(s) outside this run's scope ignored"
                          if other else ""))
         kernel_types, cov_names = _component_covariate_names(
@@ -2378,6 +2400,17 @@ class GPSearch:
                 "on the real data failed or was non-finite -- so their "
                 f"components get no p-value: {untestable[:10]}"
                 + (" ..." if len(untestable) > 10 else ""))
+        # Likewise an observed statistic whose every null draw failed
+        has_null = set(zip(draws.loc[draws.draw >= 0, "metabolite"],
+                           draws.loc[draws.draw >= 0, "covariate"]))
+        no_null = sorted(has_obs - has_null)
+        if no_null:
+            warnings.warn(
+                f"permutation_significance: {len(no_null)} (outcome, "
+                "covariate) pair(s) have an observed statistic but no null "
+                "draw -- every permuted refit failed or was non-finite -- so "
+                f"their components get no p-value: {no_null[:10]}"
+                + (" ..." if len(no_null) > 10 else ""))
 
         out = []
         for (cov, kt), g in draws.groupby(["covariate", "kernel_type"]):
@@ -2394,7 +2427,11 @@ class GPSearch:
             res["log_bf"] = res["metabolite"].map(obs)
             out.append(res)
 
-        results = pd.concat(out, ignore_index=True)
+        # Nothing testable (every observed or null refit failed): an empty
+        # table, after the warnings above, rather than a crash
+        results = pd.concat(out, ignore_index=True) if out else pd.DataFrame(
+            columns=["metabolite", "p_value", "null_centre", "null_sd", "n_draws",
+                     "q_value", "covariate", "kernel_type", "stratum", "log_bf"])
 
         # Warn when the permutation budget is too coarse for BH to work.
         # The finest p obtainable is 1/N over the pooled non-degenerate
