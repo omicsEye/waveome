@@ -98,8 +98,8 @@ Status: `[ ]` open · `[~]` in progress · `[x]` done
   - Reinstall the library on the cluster only when no sweep jobs are
     running.
 
-- [~] **A3. Every simulated cell has both treatment arms in training —
-  code done 2026-11-29; 729 cells to rerun on Pegasus.** Author decision:
+- [x] **A3. Every simulated cell has both treatment arms in training —
+  code done 2026-11-29; the sweep is rerun in full (A4).** Author decision:
   every cell has at least one unit in each arm.
   *Found:* `sim_data` draws `prob_treat ~ Beta(1, 1)` per cell, so every
   unit was in one arm in 12-13 of 50 replicates at 10 units (4-5 at 50, 2 at
@@ -111,21 +111,40 @@ Status: `[ ]` open · `[~]` in progress · `[x]` done
   *Fix:* `sim_data` redraws the arm assignment and observation counts until
   both arms have rows in `simulate_split`'s training split (`train_rows`).
   A seed whose first draw passes keeps it, so its data and its finished
-  cell are unchanged; only the 729 redrawn cells (54 large, 675 small) have
-  new data.
+  cell are unchanged; 729 cells (54 large, 675 small) have new data.
   *Acceptance:* `tests/test_sim_treat_arms.py` (both arms in every training
-  split; passing seeds keep their first draw; listed seeds are redrawn;
+  split; passing seeds keep their first draw; the others are redrawn;
   `train_rows` is the old split), and the new code reproduces the committed
   code's data exactly for every seed that passes.
-  *Pegasus, once the running sweep has finished (queued tasks read the
-  script when they start, so pull only when nothing is queued):*
-  1. pull; `python sim_redrawn_cells.py --files ./sim_waveome_output/cells`
-     lists the stale pickles and checkpoints: check, then delete them;
-  2. `python sim_redrawn_cells.py` prints the array task ids to resubmit
-     per SIZE and TASK_OFFSET (large tasks 1-450 are the 500 x 16 cells:
-     8 CPUs, 90G);
-  3. then the baseline refit (one run, after these cells finish), and
-     rerun `sim_snr_table.py`, whose table includes redrawn seeds.
+
+- [~] **A4. Simulation baselines and scoring fixed; the sweep is rerun in
+  full — code done 2026-11-29; review, a local end-to-end cell, then
+  Pegasus.** Author decision: every method of every cell is rerun on the
+  new code, rather than refitting the baselines beside the sweep's waveome
+  rows (one code version and provenance for every result; the library
+  fixes since the sweep began, e.g. A2, apply everywhere). The refit
+  scripts (`sim_baseline_refit.py`, `--baseline-refit`) were removed.
+  *Changes:* every model of log(y + 1) (mixed_lm, lasso, ARD) scores KL on
+  the count scale (`calc_kl_log_normal`; it used a density of log(y + 1),
+  ~0.3-1.5 nats per observation in their favour); every MSE uses the
+  model's mean count (author decision), for waveome and NB-ARD exp(m + v/2)
+  of the latent (`nb_gp_mean_count`); NB-ARD's MSE exponentiated a count;
+  the GLM and GAM test terms and choose dispersion from 0.5 and 1-10; the
+  GAM predicts all-zero training units with the mean intercept; the mixed
+  model's predictions, likelihood-ratio tests and refit are fixed, with a
+  time:treat fixed effect and no random treat slope (author decisions);
+  each baseline row records a `fit_status`.
+  *Pegasus (pull only when nothing is queued: queued tasks read the
+  script when they start):*
+  1. cancel the running sweep; pull; reinstall the library (see
+     `sim_waveome_hpc_script.sh`);
+  2. move the old `cells/` aside (do not mix old and new pickles; delete
+     it once the new sweep is aggregated), with its `.perm.csv` and
+     `.search` checkpoints, which hold the old data's draws;
+  3. resubmit every array as in `sim_waveome_hpc_script.sh` (large tasks
+     1-450 are the 500 x 16 cells: 8 CPUs, 90G);
+  4. rerun `sim_snr_table.py`, whose table includes redrawn seeds; then
+     `sim_aggregate.py` on the new cells.
 
 ## B. Notebook work (unblocked -- A1 needs no re-run)
 

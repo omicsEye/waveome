@@ -12,7 +12,9 @@ often below 0 (better than the true model). Checked here:
      positive KL with calc_kl_log_normal, where calc_kl_all's Gaussian
      branch scores it below 0;
   3. log_normal_count_mean is the mean count of the model;
-  4. true_pmf leaves calc_kl_all's NB scores unchanged.
+  4. true_pmf leaves calc_kl_all's NB scores unchanged;
+  5. nb_gp_mean_count is the NB GP's mean count, exp(m + v/2) of its latent
+     (above predict_y's exp(m)), and refuses another likelihood.
 
 No pytest in this environment, so this runs directly:
 
@@ -90,11 +92,32 @@ def check_nb_unchanged():
     print("[ok] calc_kl_all's NB KL is unchanged")
 
 
+def check_nb_gp_mean():
+    import gpflow
+    rng = np.random.default_rng(9102)
+    x = rng.normal(size=(60, 2))
+    y = rng.poisson(np.exp(1 + x[:, 0]))
+    model = h.fit_nb_ard(x, y, x.copy(), False)
+    m, v = (a.numpy().ravel() for a in model.predict_f(x))
+    hat = h.nb_gp_mean_count(model, x)
+    assert np.allclose(hat, np.exp(m + v / 2)) and (v > 0).all()
+    assert (hat > model.predict_y(x)[0].numpy().ravel()).all()
+    gpr = gpflow.models.GPR((x, y.reshape(-1, 1).astype(float)), gpflow.kernels.SquaredExponential())
+    try:
+        h.nb_gp_mean_count(gpr, x)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("nb_gp_mean_count accepted a Gaussian likelihood")
+    print("[ok] nb_gp_mean_count is exp(m + v/2), above predict_y's exp(m)")
+
+
 def main():
     check_log_count_prob()
     check_kl_sign()
     check_mean()
     check_nb_unchanged()
+    check_nb_gp_mean()
     print("\nall checks passed")
 
 

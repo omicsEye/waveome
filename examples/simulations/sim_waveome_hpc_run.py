@@ -559,6 +559,20 @@ def log_normal_count_mean(mu, sd):
     return np.exp(np.asarray(mu, dtype=float) + np.asarray(sd, dtype=float) ** 2 / 2) - 1
 
 
+def nb_gp_mean_count(model, x):
+    """Mean count of a GP with waveome's NB likelihood (log link) at x,
+    E[exp(f)] = exp(m + v/2) over the latent f ~ N(m, v): the point
+    prediction scored by MSE, as for the models of log(y + 1). (predict_y's
+    mean is exp(m), which leaves out the latent variance.) A non-finite
+    prediction is NaN, which mean_squared_error fills with its y_int."""
+    if not isinstance(model.likelihood, waveome.likelihoods.NegativeBinomial):
+        raise TypeError(f"nb_gp_mean_count needs waveome's NB likelihood, not {type(model.likelihood)}")
+    m, v = model.predict_f(tf.convert_to_tensor(np.asarray(x), dtype=tf.dtypes.double))
+    hat = np.exp(m.numpy().ravel() + v.numpy().ravel() / 2)
+    hat[~np.isfinite(hat)] = np.nan
+    return hat
+
+
 # NB-ARD uses waveome's own sparse approximation (SparseGP in
 # model_classes.py): every training row as a fixed inducing point when there
 # are at most this many, otherwise a seeded random subset of this size that is
@@ -753,8 +767,8 @@ def fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict, desig
     whose lengthscale is in (0.01, 6).
 
     The KL is calc_kl_all's, from the model's predictive count pmf. The MSE
-    uses the predictive mean count (predict_y, the same point prediction as
-    waveome's). (It once used exp of that mean, an exponentiated count.)
+    uses the model's mean count (nb_gp_mean_count, as for waveome). (It once
+    used exp of predict_y's mean, an exponentiated count.)
 
     Returns the features, train/holdout KL and MSE, and status "ok".
     """
@@ -765,8 +779,8 @@ def fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict, desig
     out = {"features": ",".join(design_terms(names[(ls < 6) & (ls > 0.01)])), "status": "ok"}
     for part, df, x, true in [("train", train_df, x_train, train_dict),
                               ("holdout", holdout_df, x_holdout, holdout_dict)]:
-        hat = model.predict_y(x)[0].numpy().ravel()
-        hat[~np.isfinite(hat)] = train_df[o].mean()
+        hat = nb_gp_mean_count(model, x)
+        hat[np.isnan(hat)] = train_df[o].mean()
         out[f"{part}_kl"] = calc_kl_all(
             n=true[o]["n"], p=true[o]["p"], x=x, y=df[o], est_m=model, m_type="gp")
         out[f"{part}_mse"] = float(np.mean((df[o].to_numpy(dtype=float) - hat) ** 2))
@@ -848,9 +862,8 @@ class StageResources:
 
 def simulate_split(kern_out, rate, num_units, epsilon, alpha, random_seed):
     """One cell's data and its 80/20 train/holdout split, with the true
-    likelihood parameters of each part. Deterministic in random_seed, so
-    sim_baseline_refit.py can regenerate a finished cell's data. All None if the
-    data simulation fails."""
+    likelihood parameters of each part. Deterministic in random_seed. All
+    None if the data simulation fails."""
     sim_df, sim_dict = sim_data(
         kern_out=kern_out,
         random_seed=random_seed,
@@ -1091,6 +1104,9 @@ def run_simulation(
     # Create output dataframe
     output_df = input_df.copy()
     output_df["features"] = ""
+    # The baselines' fit status ("ok", "no_fit", "wald_failed"), for
+    # sim_aggregate.py's fit_failures.csv; waveome's rows have none
+    output_df["fit_status"] = None
     output_df[["train_kl", "holdout_kl", "train_mse", "holdout_mse"]] = np.nan
 
     # Output names
@@ -1153,9 +1169,7 @@ def run_simulation(
         )
         gpp_train_mse = mean_squared_error(
             y_true=train_df[o],
-            y_pred=gps_sim_pen.models[o].predict_y(
-                tf.convert_to_tensor(train_df[input_names])
-            )[0].numpy().flatten(),
+            y_pred=nb_gp_mean_count(gps_sim_pen.models[o], train_df[input_names]),
             y_int=train_df[o].mean()
         )
         output_df.loc[
@@ -1172,9 +1186,7 @@ def run_simulation(
         )
         gpp_holdout_mse = mean_squared_error(
             y_true=holdout_df[o],
-            y_pred=gps_sim_pen.models[o].predict_y(
-                tf.convert_to_tensor(holdout_df[input_names])
-            )[0].numpy().flatten(),
+            y_pred=nb_gp_mean_count(gps_sim_pen.models[o], holdout_df[input_names]),
             y_int=train_df[o].mean()
 
         )
@@ -1258,9 +1270,8 @@ def run_simulation(
             # y_pred=gps_sim_search.models[o]["models"][gps_sim_search.models[o]["best_model"]]["model"].predict_y(
             #     tf.convert_to_tensor(train_df[input_names])
             # )[0].numpy().flatten()
-            y_pred=gps_sim_search.models[o].predict_y(
-                tf.convert_to_tensor(train_df[input_names])
-            )[0].numpy().flatten()
+            y_pred=nb_gp_mean_count(gps_sim_search.models[o], train_df[input_names]),
+            y_int=train_df[o].mean()
         )
         output_df.loc[
             (output_df["model"] == "waveome_search") & (output_df["output"] == o),
@@ -1277,9 +1288,8 @@ def run_simulation(
         )
         gps_holdout_mse = mean_squared_error(
             y_true=holdout_df[o], 
-            y_pred=gps_sim_search.models[o].predict_y(
-                tf.convert_to_tensor(holdout_df[input_names])
-            )[0].numpy().flatten()
+            y_pred=nb_gp_mean_count(gps_sim_search.models[o], holdout_df[input_names]),
+            y_int=train_df[o].mean()
         )
         output_df.loc[
             (output_df["model"] == "waveome_search") & (output_df["output"] == o),
@@ -1301,8 +1311,8 @@ def run_simulation(
             print(f"Mixed LM {o}: {mm_out['status']}")
         output_df.loc[
             (output_df["model"] == "mixed_lm") & (output_df["output"] == o),
-            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
-        ] = [mm_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "fit_status"]
+        ] = [mm_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "status"]]
 
     end_time = time.time()
     print(f"Mixed LM time: {end_time - start_time}")
@@ -1319,8 +1329,8 @@ def run_simulation(
             print(f"NB GLM {o}: {glm_out['status']}")
         output_df.loc[
             (output_df["model"] == "glm") & (output_df["output"] == o),
-            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
-        ] = [glm_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "fit_status"]
+        ] = [glm_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "status"]]
 
     end_time = time.time()
     print(f"NB-GLM time: {end_time - start_time}")
@@ -1337,8 +1347,8 @@ def run_simulation(
             print(f"NB GAM {o}: {gam_out['status']}")
         output_df.loc[
             (output_df["model"] == "gam") & (output_df["output"] == o),
-            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
-        ] = [gam_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "fit_status"]
+        ] = [gam_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "status"]]
 
     end_time = time.time()
     print(f"GAM time: {end_time - start_time}")
@@ -1357,8 +1367,8 @@ def run_simulation(
             print(f"LASSO {o}: {lasso_out['status']}")
         output_df.loc[
             (output_df["model"] == "lasso") & (output_df["output"] == o),
-            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
-        ] = [lasso_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "fit_status"]
+        ] = [lasso_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "status"]]
 
     end_time = time.time()
     print(f"LASSO time: {end_time - start_time}")
@@ -1375,8 +1385,8 @@ def run_simulation(
             print(f"GP-ARD {o}: {ard_out['status']}")
         output_df.loc[
             (output_df["model"] == "ard") & (output_df["output"] == o),
-            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
-        ] = [ard_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "fit_status"]
+        ] = [ard_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "status"]]
 
     end_time = time.time()
     print(f"ARD time: {end_time - start_time}")
@@ -1392,8 +1402,8 @@ def run_simulation(
                                          design, random_seed)
         output_df.loc[
             (output_df["model"] == "nb_ard") & (output_df["output"] == o),
-            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]
-        ] = [nb_ard_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse"]]
+            ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "fit_status"]
+        ] = [nb_ard_out[k] for k in ["features", "train_kl", "train_mse", "holdout_kl", "holdout_mse", "status"]]
 
     end_time = time.time()
     print(f"NB-ARD time: {end_time - start_time}")

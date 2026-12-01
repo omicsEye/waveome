@@ -177,8 +177,13 @@ def check_end_to_end():
             res = pd.DataFrame({"stage": ["penalized", "permutation"],
                                 "wall_s": [1800.0, 1800.0], "peak_rss_gb": [1.5, 2.0],
                                 "n_train": 32})
+            # The baselines record a fit status; one GLM fit fails
+            met = make_metrics(r, feats).drop(columns=list(SETTING) + ["run_id"])
+            met["fit_status"] = np.where(met.model == "glm", "ok", None)
+            if r == 0:
+                met.loc[(met.model == "glm") & (met.output == "y1"), ["features", "fit_status"]] = ["", "no_fit"]
             with open(os.path.join(cells, f"cell_rate4_units10_eps0_alpha0.5_run{r}.pickle"), "wb") as h:
-                pickle.dump({"metrics": make_metrics(r, feats).drop(columns=list(SETTING) + ["run_id"]),
+                pickle.dump({"metrics": met,
                              "permutation_draws": make_draws(r, rng).drop(columns=list(SETTING) + ["run_id"]),
                              "resources": res, "provenance": {"git_commit": "abc1234def"}}, h)
         with open(os.path.join(cells, "cell_rate4_units10_eps0_alpha0.5_run12.pickle"), "wb") as h:
@@ -196,30 +201,14 @@ def check_end_to_end():
         assert np.allclose(ok.peak_gb, 2.0) and (ok.commit == "abc1234").all()
         s = pd.read_csv(os.path.join(out, "scores.csv"))
         glm = s[(s.method == "glm") & (s.level == "covariate") & (s.output == "all")].iloc[0]
-        # glm calls time everywhere (4 TP per replicate) and misses treat on y3, y4
-        assert (glm.tp, glm.fp, glm.fn, glm.tn) == (48, 0, 24, 24)
+        # glm calls time everywhere (4 TP per replicate) but in its failed
+        # fit, and misses treat on y3, y4
+        assert (glm.tp, glm.fp, glm.fn, glm.tn) == (47, 0, 25, 24)
         pen = s[(s.method == "waveome_penalized") & (s.level == "covariate")
                 & (s.output == "all")].iloc[0]
         assert (pen.tp, pen.fp, pen.fn, pen.tn) == (12 * 4, 0, 12 * 2, 12 * 2)
-        assert len(pd.read_csv(os.path.join(out, "fit_failures.csv"))) == 0
-
-        # With refit GLM and GAM rows: one GAM fit of the 48 failed
-        refit = pd.DataFrame([dict(**SETTING, run_id=r, output=o, model=m, features="time",
-                                   train_kl=0.1, holdout_kl=0.1, train_mse=1.0, holdout_mse=1.0,
-                                   status="ok", verified=True)
-                              for r in range(12) for m in ["glm", "gam"]
-                              for o in ["y1", "y2", "y3", "y4"]])
-        refit.loc[(refit.model == "gam") & (refit.run_id == 0) & (refit.output == "y1"),
-                  ["status", "features"]] = ["no_fit", ""]
-        refit.to_csv(os.path.join(tmp, "refit.csv"), index=False)
-        p = subprocess.run([sys.executable, os.path.join(SIM, "sim_aggregate.py"),
-                            "--cells", cells, "--out-dir", out,
-                            "--baseline-refit", os.path.join(tmp, "refit.csv")],
-                           capture_output=True, text=True)
-        assert p.returncode == 0, p.stderr
         f = pd.read_csv(os.path.join(out, "fit_failures.csv")).set_index("model")
-        assert f.n_fits.to_dict() == {"gam": 48, "glm": 48}
-        assert f.no_fit.to_dict() == {"gam": 1, "glm": 0}
+        assert f.n_fits.to_dict() == {"glm": 48} and f.no_fit.to_dict() == {"glm": 1}, f
         assert "failed fits" in p.stdout, p.stdout
     print("[ok] end to end on synthetic cell pickles, empty cell reported, failed fits tabled")
 

@@ -1,5 +1,4 @@
-"""The simulation's baselines select terms and are scored on one scale, and
-their refit is checked.
+"""The simulation's baselines select terms and are scored on one scale.
 
 The sweep's original GLM (per-unit effects, id x time, id x treat) had more
 columns than rank, so it never produced standard errors and never selected
@@ -27,23 +26,16 @@ anything; its GAM could not test treat or treat x time. Checked here:
      and a one-arm cell drops treat instead of failing;
   9. lasso and ARD (models of log(y + 1)) score KL on the count scale with
      their own SD (the lasso's training residual SD; the GP's predictive
-     SD) and MSE with their mean count, and NB-ARD's MSE uses its
-     predictive mean count, on the shared lm_design (no unit x unit
-     columns);
- 10. sim_baseline_refit.py refits finished cells, marks a cell whose stored
-     value does not match its regenerated data as unverified, and resumes
-     without adding rows; sim_aggregate.py --baseline-refit then uses only
-     verified rows.
+     SD) and MSE with their mean count, and NB-ARD's MSE uses its mean
+     count (exp(m + v/2) of its latent), on the shared lm_design (no unit x
+     unit columns).
 
 No pytest in this environment, so this runs directly:
 
     python tests/test_sim_baselines.py
 """
 import os
-import pickle
-import subprocess
 import sys
-import tempfile
 import warnings
 
 # One BLAS thread, as the refit script sets, before numpy is imported here
@@ -57,8 +49,6 @@ import pandas as pd  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM = os.path.join(ROOT, "examples", "simulations")
 sys.path.insert(0, SIM)
-import sim_aggregate as agg  # noqa: E402
-import sim_baseline_refit as refit  # noqa: E402
 import sim_waveome_hpc_run as h  # noqa: E402
 
 warnings.filterwarnings("ignore")
@@ -323,65 +313,12 @@ def check_lasso_ard():
         out = h.fit_nb_ard_baseline("y1", tr, ho, td, hd, design, random_seed=3)
     finally:
         h.fit_nb_ard = fit_model
-    hat = models[0].predict_y(x_holdout)[0].numpy().ravel()
+    m, v = models[0].predict_f(x_holdout)
+    hat = np.exp(m.numpy().ravel() + v.numpy().ravel() / 2)
     assert np.isclose(out["holdout_mse"], np.mean((ho.y1.to_numpy() - hat) ** 2)), out
     assert np.isfinite(out["holdout_kl"]) and out["status"] == "ok", out
     print("[ok] lasso and ARD scored on the count scale with their own SD and mean count; "
-          "NB-ARD's MSE from its predictive mean")
-
-
-def write_cell(cells, run_id, stored_kl, n_train):
-    met = pd.DataFrame([dict(model=m, output=o, features="", train_kl=0.1, holdout_kl=0.1,
-                             train_mse=1.0, holdout_mse=1.0)
-                        for m in ["glm", "gam", "lasso"] for o in ["y1", "y2", "y3", "y4"]])
-    met.loc[(met.model == "glm") & (met.output == "y1"), "holdout_kl"] = stored_kl
-    res = pd.DataFrame({"stage": ["nb_glm"], "wall_s": [1.0], "peak_rss_gb": [1.0], "n_train": n_train})
-    name = "cell_rate{rate:g}_units{units}_eps{epsilon:g}_alpha{alpha:g}".format(**CELL)
-    with open(os.path.join(cells, f"{name}_run{run_id}.pickle"), "wb") as handle:
-        pickle.dump({"metrics": met, "permutation_draws": None, "resources": res,
-                     "provenance": {"git_commit": "abc1234"}}, handle)
-    return met.assign(**CELL, run_id=run_id)
-
-
-def check_refit_end_to_end():
-    with tempfile.TemporaryDirectory() as tmp:
-        cells = os.path.join(tmp, "cells")
-        os.makedirs(cells)
-        metrics = []
-        for run_id, corrupt in [(3, False), (4, True)]:
-            s, tr, ho, td, hd = h.simulate_split(
-                h.kern_out, CELL["rate"], CELL["units"], CELL["epsilon"], CELL["alpha"], run_id)
-            kl = refit.original_glm_holdout_kl("y1", tr, ho, hd, sorted(set(s.id)))
-            metrics.append(write_cell(cells, run_id, kl + 1 if corrupt else kl, len(tr)))
-        with open(os.path.join(cells, "cell_rate4_units10_eps0_alpha10_run5.pickle"), "wb") as handle:
-            pickle.dump({"metrics": pd.DataFrame(), "permutation_draws": None, "resources": None}, handle)
-
-        out = os.path.join(tmp, "baseline_refit.csv")
-        cmd = [sys.executable, os.path.join(SIM, "sim_baseline_refit.py"), "--cells", cells, "--out", out]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        assert p.returncode == 0, p.stderr[-2000:]
-        rows = pd.read_csv(out)
-        assert len(rows) == 16 and set(rows.run_id) == {3, 4}
-        assert rows.groupby("model").size().to_dict() == {"gam": 8, "glm": 8}
-        assert rows.groupby("run_id").verified.first().to_dict() == {3: True, 4: False}
-        assert set(rows.status) <= {"ok", "no_fit", "wald_failed"}
-
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        assert p.returncode == 0 and "0 cells to refit" in p.stdout, p.stdout
-        assert len(pd.read_csv(out)) == 16, "resume added rows"
-
-        swapped, note = agg.use_baseline_refit(pd.concat(metrics, ignore_index=True), rows)
-        for model in ["glm", "gam"]:
-            new = swapped[swapped.model == model]
-            assert set(new.run_id) == {3} and len(new) == 4, model
-        assert (swapped.model == "lasso").sum() == 8
-        assert "1 cells have no GLM or GAM rows (1 failed the data check)" in note, note
-        # The refit's fit status is carried through for the failure table
-        assert swapped.loc[swapped.model.isin(["glm", "gam"]), "fit_status"].notna().all()
-        assert swapped.loc[swapped.model == "lasso", "fit_status"].isna().all()
-        f = agg.fit_failures(swapped)
-        assert sorted(f.model) == ["gam", "glm"] and (f.n_fits == 4).all(), f
-    print("[ok] refit marks a mismatched cell unverified, resumes, and aggregation uses verified rows")
+          "NB-ARD's MSE from its mean count")
 
 
 def main():
@@ -394,7 +331,6 @@ def main():
     check_failed_fits()
     check_mixed()
     check_lasso_ard()
-    check_refit_end_to_end()
     print("\nall checks passed")
 
 

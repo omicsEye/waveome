@@ -8,9 +8,9 @@ have training rows. Checked here:
   1. train_rows is simulate_split's split (the expression it replaced);
   2. every seed's training split has both arms, at the sizes where one-arm
      cells were common;
-  3. a seed whose first draw already had both arms keeps that draw (so its
-     data, and the sweep's finished cell, are unchanged), and a seed that
-     sim_redrawn_cells.py lists gets a different draw;
+  3. a seed whose first draw already had both arms in training keeps that
+     draw (so its data are as before the change), and any other seed gets a
+     different draw;
   4. fewer than 2 units is an error rather than an endless redraw.
 
 No pytest in this environment, so this runs directly:
@@ -27,12 +27,21 @@ import pandas as pd
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM = os.path.join(ROOT, "examples", "simulations")
 sys.path.insert(0, SIM)
-import sim_redrawn_cells as redrawn  # noqa: E402
 import sim_waveome_hpc_run as h  # noqa: E402
 
 warnings.filterwarnings("ignore")
 SEEDS = range(50)
 SIZES = [(10, 2), (10, 4), (10, 16), (50, 2), (100, 4)]
+
+
+def first_draw_one_arm(run_id, units, rate):
+    """True if sim_data's first draw for this seed lacks an arm in training
+    (so it is redrawn). The sweep uses fixed_num=False."""
+    np.random.seed(run_id)
+    treat_group = np.random.binomial(n=1, p=np.random.beta(a=1, b=1), size=units)
+    num_obs = np.random.poisson(lam=rate, size=units)
+    row_treat = np.repeat(treat_group, num_obs)
+    return len(np.unique(row_treat[h.train_rows(len(row_treat), run_id)])) < 2
 
 
 def design(run_id, units, rate):
@@ -70,15 +79,14 @@ def check_kept_and_redrawn():
             first = (np.array_equal(got_treat.to_numpy(), treat[num_obs > 0])
                      and np.array_equal(got_obs.to_numpy(), num_obs[num_obs > 0])
                      and np.array_equal(got_treat.index.to_numpy(), np.flatnonzero(num_obs > 0)))
-            if redrawn.first_draw_one_arm(seed, units, rate):
+            if first_draw_one_arm(seed, units, rate):
                 assert not first, (units, rate, seed)
                 n_redrawn += 1
             else:
                 assert first, (units, rate, seed)
                 n_kept += 1
     assert n_redrawn > 0
-    print(f"[ok] {n_kept} seeds keep their first draw; the {n_redrawn} that "
-          "sim_redrawn_cells.py lists are redrawn")
+    print(f"[ok] {n_kept} seeds keep their first draw; the other {n_redrawn} are redrawn")
 
 
 def check_too_few_units():
