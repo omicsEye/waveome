@@ -173,7 +173,8 @@ def penalized_tests(draws, q, jobs=1):
     if not out:
         return pd.DataFrame(columns=SETTING + ["run_id", "metabolite", "kernel_idx",
                                                "covariate", "kernel_type", "p_value",
-                                               "q_value", "hit"])
+                                               "null_centre", "null_sd", "n_draws",
+                                               "q_value", "log_bf", "hit"])
     res = pd.concat(out, ignore_index=True)
     res["hit"] = res["q_value"] <= q
     return res

@@ -33,6 +33,8 @@ import pandas as pd  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM = os.path.join(ROOT, "examples", "simulations")
+# The checkout's waveome, not an installed copy
+sys.path.insert(0, ROOT)
 sys.path.insert(0, SIM)
 import sim_aggregate as agg  # noqa: E402
 
@@ -112,6 +114,10 @@ def check_penalized_calls():
     draws.loc[nan_row, "log_bf"] = np.nan
     draws, _ = agg.clean_draws(draws)
     tests = agg.penalized_tests(draws, q=0.10)
+    # With no draws, the same columns
+    empty = agg.penalized_tests(draws.iloc[:0], q=0.10)
+    assert len(empty) == 0 and set(empty.columns) == set(tests.columns), \
+        set(tests.columns) ^ set(empty.columns)
     assert len(tests) == 20 * 4 * 4 - 2
     built = tests.apply(lambda r: (r.metabolite, r.covariate, r.kernel_idx) in STRONG, axis=1)
     assert tests.hit[built].all() and not tests.hit[~built].any()
@@ -190,9 +196,11 @@ def check_end_to_end():
             pickle.dump({"metrics": pd.DataFrame(), "permutation_draws": None,
                          "resources": None, "provenance": {"git_commit": "abc1234def"}}, h)
         out = os.path.join(tmp, "agg")
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+            [ROOT] + [v for v in [os.environ.get("PYTHONPATH")] if v])}
         p = subprocess.run([sys.executable, os.path.join(SIM, "sim_aggregate.py"),
                             "--cells", cells, "--out-dir", out],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
         assert p.returncode == 0, p.stderr
         status = pd.read_csv(os.path.join(out, "cell_status.csv"))
         assert (status.status == "ok").sum() == 12 and (status.status == "empty").sum() == 1

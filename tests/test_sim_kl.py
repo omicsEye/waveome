@@ -28,6 +28,8 @@ import numpy as np
 from scipy.stats import nbinom, norm
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The checkout's waveome, not an installed copy
+sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "examples", "simulations"))
 import sim_waveome_hpc_run as h  # noqa: E402
 

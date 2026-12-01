@@ -26,6 +26,8 @@ import pandas as pd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIM = os.path.join(ROOT, "examples", "simulations")
+# The checkout's waveome, not an installed copy
+sys.path.insert(0, ROOT)
 sys.path.insert(0, SIM)
 import sim_waveome_hpc_run as h  # noqa: E402
 
