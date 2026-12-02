@@ -45,7 +45,7 @@ import os
 import sys
 import warnings
 
-# One BLAS thread, as the refit script sets, before numpy is imported here
+# One BLAS thread, as the sweep sets, before numpy is imported here
 for _v in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
            "VECLIB_MAXIMUM_THREADS"]:
     os.environ.setdefault(_v, "1")
@@ -213,12 +213,26 @@ def check_failed_fits():
         out = fit("y1", tr, ho, td, hd)
         assert out["status"] == "no_fit" and out["features"] == "", out
         assert np.isfinite(out["holdout_kl"]), out
-    # A sweep cell in which one unit has nonzero y3 counts: the GAM's spline
-    # test returns NaN
-    _, tr, ho, td, hd = h.simulate_split(h.kern_out, 2, 10, 2.0, 10.0, 0)
-    out = h.fit_nb_gam("y3", tr, ho, td, hd)
-    assert out["status"] == "wald_failed" and out["features"] == "", out
-    assert np.isfinite(out["holdout_kl"]), out
+    # A Wald test that returns NaN without raising (as the GAM's spline test
+    # did in small cells where one unit had nonzero counts; forced here, as
+    # whether a cell gives one depends on the statsmodels version)
+    from statsmodels.genmod.generalized_linear_model import GLMResults
+    tr, ho, td, hd = nb_data()
+    wald = GLMResults.wald_test_terms
+
+    def nan_wald(self, *a, **k):
+        res = wald(self, *a, **k)
+        res.table["pvalue"] = np.nan
+        return res
+
+    GLMResults.wald_test_terms = nan_wald
+    try:
+        outs = [fit("y1", tr, ho, td, hd) for fit in [h.fit_nb_glm, h.fit_nb_gam]]
+    finally:
+        GLMResults.wald_test_terms = wald
+    for out in outs:
+        assert out["status"] == "wald_failed" and out["features"] == "", out
+        assert np.isfinite(out["holdout_kl"]), out
     print("[ok] an all-zero outcome is no_fit; a NaN Wald test is wald_failed")
 
 

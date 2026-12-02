@@ -91,8 +91,9 @@ Status: `[ ]` open · `[~]` in progress · `[x]` done
     resume, and the shipped-p-values guard).
 
   *Sweep side:*
-  - `sim_waveome_hpc_run.py` still catches the old error, for the running
-    sweep, which uses the library installed before this fix.
+  - `sim_waveome_hpc_run.py` caught the old error for the sweep that ran on
+    the library installed before this fix; the catch was removed with the
+    full rerun (A4), which reinstalls the library first.
   - `sim_aggregate.py` applies the same rule to those cells: it drops
     duplicate draws, and drops whole any draw with a non-finite component.
   - Reinstall the library on the cluster only when no sweep jobs are
