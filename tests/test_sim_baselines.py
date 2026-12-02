@@ -12,27 +12,30 @@ anything; its GAM could not test treat or treat x time. Checked here:
   4. a cell with every unit in one arm drops treat (GLM) or time*treat (GAM)
      instead of failing;
   5. the GAM predicts a finite holdout KL for a unit whose training counts
-     are all zero and for a unit with no training rows, both from the mean
-     fitted intercept (not ~0);
+     are all zero and for a unit with no training rows, both the pooled
+     training mean count (not ~0);
   6. both score their KL with the dispersion they selected, not 1, and the
      dispersion grid reaches the sweep's lowest, 0.5;
   7. an all-zero training outcome is "no_fit", and a Wald test returning
      NaN is "wald_failed";
-  8. the mixed model (fit_mixed): its candidates are fit by ML, with no
+  8. the mixed model (fit_mixed): its candidates are fit by ML and its
+     final model by REML, with no
      random slope on treat, its likelihood-ratio tests return p-values, its
      refit keeps the chosen random effects, it calls a treat-specific time
      slope as time*treat, its predictions add each unit's random effects (as
      statsmodels' fitted values do; 0 and a wider SD for an unseen unit),
+     its SD includes each seen unit's random-effect uncertainty,
      and a one-arm cell drops treat instead of failing;
   9. lasso and ARD (models of log(y + 1)) score KL on the count scale with
-     their own SD (the lasso's training residual SD; the GP's predictive
+     their own SD (the lasso's cross-validated error; the GP's predictive
      SD) and MSE with their mean count, and NB-ARD's MSE uses its mean
      count (exp(m + v/2) of its latent), on the shared lm_design (no unit x
      unit columns);
   10. a fit that fails (NB-ARD or ARD with non-finite predictions, a
      constant training outcome) is flagged, makes no calls and is scored
      with the training-mean fallback, and a fit that raises becomes an
-     "error:" row rather than losing the cell.
+     "error:" row rather than losing the cell; ARD's lengthscales are
+     bounded below (a collapsing one made its predictions NaN).
 
 No pytest in this environment, so this runs directly:
 
@@ -157,13 +160,13 @@ def check_gam_sparse_units():
         h.calc_kl_nb = kl
     assert out["status"] == "ok", out
     assert np.isfinite([out[k] for k in ["train_kl", "holdout_kl", "train_mse", "holdout_mse"]]).all(), out
-    # Both get the mean intercept, not a prediction of ~0
+    # Both get the pooled training mean count, not a prediction of ~0
     hat = np.asarray(seen[1][3])
     as_zero = hat[np.flatnonzero(zero)]
     as_new = hat[len(zero) + np.arange(zero.sum())]
-    assert np.allclose(as_zero, as_new) and (as_zero > 0.1).all(), (as_zero, as_new)
+    assert np.allclose(as_zero, tr.y1.mean()) and np.allclose(as_new, tr.y1.mean()), (as_zero, as_new)
     print("[ok] the GAM predicts units with all-zero training counts and units without "
-          "training rows, both with the mean intercept")
+          "training rows, both with the pooled training mean")
 
 
 def check_kl_dispersion():
@@ -238,6 +241,16 @@ def check_mixed():
         new = d.iloc[:5].assign(id="unseen")
         assert np.allclose(h.get_mixed_preds(m, new), m.predict(new)), name
         assert (h.mixed_pred_sd(m, new) > np.sqrt(m.scale)).all(), name
+        # A unit it saw: the residual variance plus its random effects'
+        # variance given its data
+        row = d.iloc[[0]]
+        cov = m.random_effects_cov[row.id.iloc[0]]
+        zz = np.array([1.0 if n == "id" else row[n].iloc[0] for n in cov.index])
+        assert np.isclose(h.mixed_pred_sd(m, row)[0] ** 2, m.scale + zz @ cov.to_numpy() @ zz), name
+        assert np.allclose(h.mixed_pred_sd(m, new), h.mixed_pred_sd(m, new.iloc[:5])), name
+    # The final model is fit by REML (the selection tests by ML)
+    best, _ = h.return_linear_terms(**mods, df=d)
+    assert isinstance(best, h.MixedLMResultsWrapper) and best.method == "REML", type(best)
 
     # The refit keeps the random effects of the model the tests chose. With a
     # unit intercept and no slopes, the intercept-only model is chosen; the
@@ -307,11 +320,13 @@ def check_lasso_ard():
         assert np.isclose(out["holdout_mse"], np.mean((y - h.log_normal_count_mean(mu, sd)) ** 2))
         assert 0 < out["holdout_kl"] < 5, out
         if const_sd:
-            # The lasso's SD is its training residual SD, for holdout rows too
+            # The lasso's SD is its cross-validated error at the chosen
+            # penalty, for train and holdout rows alike
             from sklearn.linear_model import LassoCV
             z = np.log(tr.y1.to_numpy() + 1)
-            resid_sd = np.std(z - LassoCV().fit(x_train, z).predict(x_train)) + 1e-6
-            assert np.allclose(seen[0][4], resid_sd) and np.allclose(sd, resid_sd)
+            lcv = LassoCV().fit(x_train, z)
+            cv_sd = np.sqrt(lcv.mse_path_[list(lcv.alphas_).index(lcv.alpha_)].mean())
+            assert np.allclose(seen[0][4], cv_sd) and np.allclose(sd, cv_sd)
 
     models, fit_model = [], h.fit_nb_ard
     h.fit_nb_ard = lambda *a: models.append(fit_model(*a)) or models[-1]
@@ -372,6 +387,19 @@ def check_failures_flagged():
     for fit in [h.fit_mixed, h.fit_lasso]:
         out = fit("y1", zero, ho, td, hd)
         assert out["features"] == "" and np.isfinite(out["holdout_kl"]), (fit.__name__, out)
+
+    # ARD's lengthscales are bounded below (a collapsing one made its
+    # predictions NaN), under the selection rule's 0.01
+    kernels, init = [], gpflow.models.GPR.__init__
+    gpflow.models.GPR.__init__ = lambda self, data, kernel, **k: kernels.append(kernel) or init(self, data, kernel, **k)
+    try:
+        out = h.fit_ard("y1", tr, ho, td, hd, design)
+    finally:
+        gpflow.models.GPR.__init__ = init
+    ls = kernels[0].lengthscales
+    assert out["status"] == "ok" and h.ARD_MIN_LENGTHSCALE < 0.01
+    assert np.isclose(float(ls.transform.forward(-1e3)), h.ARD_MIN_LENGTHSCALE), ls.transform
+    assert (ls.numpy() >= h.ARD_MIN_LENGTHSCALE).all()
 
     # An error in a fit, and in waveome's scoring
     def broken(o, *a):

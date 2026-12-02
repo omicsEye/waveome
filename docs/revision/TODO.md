@@ -134,6 +134,28 @@ Status: `[ ]` open · `[~]` in progress · `[x]` done
   model's predictions, likelihood-ratio tests and refit are fixed, with a
   time:treat fixed effect and no random treat slope (author decisions);
   each baseline row records a `fit_status`.
+  *Independent review (Sonnet 5.5, 2026-11-30) and the fixes that followed,
+  author decisions 2026-12-02:*
+  - every method's KL is computed in log space with one per-row floor
+    (1e-300; each family had its own, and the NB one gave an infinite KL);
+    mean KL is dominated by a few cells, so report the median with it;
+  - a failed fit (no model, a failed Wald test, non-finite predictions, or
+    an exception) is flagged in `fit_status`, makes no calls, and is scored
+    with the training-mean fallback (intent to treat; NaN scores after an
+    exception); NB-ARD and ARD failed in ~1 in 5 small cells unflagged,
+    ARD keeping its features; an exception in a baseline no longer loses
+    the cell;
+  - mixed model: likelihood-ratio tests by ML, Wald tests and the final
+    fit by REML; its SD includes each seen unit's random-effect
+    uncertainty;
+  - GAM: units outside its fit get the pooled training mean count;
+  - lasso: SD from its cross-validated error;
+  - ARD: lengthscales bounded below at 1e-3 (one collapsing to ~1e-8 made
+    its predictions NaN in ~1 in 7 small cells; a noise-variance floor did
+    not help); its calls are unchanged;
+  - the permutation resume's de-duplication (5e89a45) is signed off under
+    the methodology lock: it only stops a re-run deterministic draw being
+    counted twice.
   *Pegasus (pull only when nothing is queued: queued tasks read the
   script when they start):*
   1. cancel the running sweep; pull; reinstall the library (see

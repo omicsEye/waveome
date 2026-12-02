@@ -325,18 +325,36 @@ def return_linear_terms(m_time, m_intercept, m_fe, df, cutoff=0.05):
     if b_mod is None:
         return None, []
 
+    # The fixed effects are tested, and the final model fit, by REML; ML is
+    # for the likelihood-ratio tests above. (ML underestimates the variances,
+    # which made the Wald tests liberal with few units: ~11% false treat
+    # calls at 10 units against ~8% by REML.) The GLM's Wald tests already
+    # use the unbiased residual variance.
+    re_form = "1" + "".join("+" + x.replace("id*", "") for x in re_vals if x != "id")
+    is_glm = isinstance(b_mod, sm.genmod.generalized_linear_model.GLMResultsWrapper)
+    wald_mod = b_mod
+    if not is_glm:
+        try:
+            wald_mod = mixedlm(
+                formula=b_mod.model.formula,
+                re_formula=re_form,
+                data=df,
+                groups="id"
+            ).fit(reml=True)
+        except Exception:
+            pass  # test on the ML fit
+
     # Now get significant fixed effects from best model
-    wt = b_mod.wald_test_terms(scalar=True)
+    wt = wald_mod.wald_test_terms(scalar=True)
     fe_vals = wt.table.query("pvalue < 0.05").index.tolist()
     fe_vals = [x for x in fe_vals if "Intercept" not in x]
 
     # Refit on the selected fixed effects, with the chosen model's random
-    # effects (by ML, as the candidates were fit)
-    re_form = "1" + "".join("+" + x.replace("id*", "") for x in re_vals if x != "id")
+    # effects
     fe_form = f"{b_mod.model.endog_names} ~ {'+'.join(fe_vals) or '1'}"
 
     try:
-        if isinstance(b_mod, sm.genmod.generalized_linear_model.GLMResultsWrapper):
+        if is_glm:
             b_mod_out = glm(
                 formula=fe_form,
                 data=df
@@ -347,9 +365,9 @@ def return_linear_terms(m_time, m_intercept, m_fe, df, cutoff=0.05):
                 re_formula=re_form,
                 data=df,
                 groups="id"
-            ).fit(reml=False)
+            ).fit(reml=True)
     except:
-        b_mod_out = b_mod
+        b_mod_out = wald_mod
 
     return b_mod_out, ([x.replace(":", "*") for x in fe_vals] + re_vals)
 
@@ -373,17 +391,26 @@ def get_mixed_preds(mod, x_input):
 
 def mixed_pred_sd(mod, x_input):
     """Predictive SD on the model's (log) scale for get_mixed_preds: the
-    residual SD, plus, for a unit the fit did not see (whose random effects
-    are unknown, not 0), the random effects' variance at its covariates."""
+    residual SD, plus the variance of the unit's random effects at its
+    covariates: for a unit the fit saw, given its data (random_effects_cov;
+    with one or two rows its random effects are uncertain, and leaving that
+    out let the SD collapse when the residual variance did); for a unit it
+    did not see, their whole variance (cov_re)."""
     var = np.full(len(x_input), float(mod.scale))
     if isinstance(mod, MixedLMResultsWrapper):
-        cov = mod.cov_re
+        names = list(mod.cov_re.index)
         z = np.column_stack([
             x_input[name].to_numpy(dtype=float) if name in ("time", "treat")
-            else np.ones(len(x_input)) for name in cov.index])
-        unseen = ~x_input["id"].isin(list(mod.random_effects)).to_numpy()
-        var = var + unseen * np.einsum("ij,jk,ik->i", z, cov.to_numpy(), z)
-    return np.sqrt(var)
+            else np.ones(len(x_input)) for name in names])
+        units = x_input["id"].to_numpy()
+        for u in np.unique(units):
+            rows = units == u
+            cov = mod.random_effects_cov[u] if u in mod.random_effects_cov else mod.cov_re
+            cov = cov.loc[names, names].to_numpy()
+            var[rows] += np.einsum("ij,jk,ik->i", z[rows], cov, z[rows])
+    # With one or two rows per unit the fit can interpolate (a residual
+    # variance of ~1e-10), and rounding then leaves a variance just below 0
+    return np.sqrt(np.maximum(var, 0.0))
 
 
 def fit_mixed(o, train_df, holdout_df, train_dict, holdout_dict):
@@ -619,6 +646,10 @@ def nb_gp_mean_count(model, x):
 NB_ARD_INDUCING = 500
 
 
+# ARD's lowest lengthscale (fit_ard)
+ARD_MIN_LENGTHSCALE = 1e-3
+
+
 def ard_initial_lengthscales(x):
     """Starting lengthscales for ARD and NB-ARD: sqrt(columns) for each.
 
@@ -706,10 +737,12 @@ def fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     columns; features are the terms with |coefficient| > 0.01.
 
     Scored on the count scale like the NB methods: the model is a Normal of
-    log(y + 1) with the lasso's prediction as mean and its training
-    residual SD, and the KL uses each count's probability under it
-    (calc_kl_log_normal); the MSE uses its mean count. (The KL once used a
-    density of log(y + 1), with the SD of the residuals being scored.)
+    log(y + 1) with the lasso's prediction as mean and, as SD, the root of
+    its cross-validated MSE at the chosen penalty, and the KL uses each
+    count's probability under it (calc_kl_log_normal); the MSE uses its mean
+    count. (The KL once used a density of log(y + 1), with the SD of the
+    residuals being scored; the training residual SD collapses when, as in
+    small cells, the lasso has about as many columns as rows.)
 
     Returns the features, train/holdout KL and MSE, and a status: "ok",
     "no_fit" (LassoCV failed) or "nonfinite" (non-finite predictions); a
@@ -725,7 +758,9 @@ def fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     x = {"train": x_train, "holdout": x_holdout}
 
     def mu_sd(part, df):
-        sd = np.std(z - lcv.predict(x_train)) + 1e-6
+        # Its cross-validated error at the chosen penalty, out of sample
+        i = np.flatnonzero(np.isclose(lcv.alphas_, lcv.alpha_))[0]
+        sd = np.sqrt(lcv.mse_path_[i].mean())
         return lcv.predict(x[part]), np.full(len(df), sd)
 
     scores, ok = _score_log_normal(
@@ -754,14 +789,18 @@ def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     """
     x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
     z = np.log(train_df[o].to_numpy(dtype=float) + 1)
+    kernel = gpflow.kernels.SquaredExponential(lengthscales=ard_initial_lengthscales(x_train))
+    # Lengthscales bounded below: one collapsing to ~1e-8 made the
+    # predictions of ~1 in 7 small-cell fits NaN. The bound is below the
+    # selection rule's 0.01, so a collapsed lengthscale is still not selected.
+    kernel.lengthscales = gpflow.Parameter(
+        kernel.lengthscales.numpy(), transform=gpflow.utilities.positive(lower=ARD_MIN_LENGTHSCALE))
     gp = gpflow.models.GPR(
         data=(
             tf.convert_to_tensor(x_train, dtype=tf.dtypes.double),
             tf.convert_to_tensor(z.reshape(-1, 1), dtype=tf.dtypes.double)
         ),
-        kernel=gpflow.kernels.SquaredExponential(
-            lengthscales=ard_initial_lengthscales(x_train)
-        ),
+        kernel=kernel,
     )
     try:
         gpflow.optimizers.Scipy().minimize(gp.training_loss, gp.trainable_variables)
@@ -1038,10 +1077,12 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
     intercepts absorb treat, so a treat main effect is not tested. Null
     terms are called in ~1% of datasets. Units whose training counts are all
     zero carry no information on time and are left out of the fit. They,
-    and holdout units without training rows, get the mean fitted intercept:
-    a zero in a unit's one or two training rows is weak evidence that its
-    mean is 0, and predicting ~0 cost hundreds of nats of holdout KL when it
-    was not. Holdout times are clipped to the training range (the spline's
+    and holdout units without training rows, are predicted the pooled
+    training mean count: a zero in a unit's one or two training rows is weak
+    evidence that its mean is 0 (predicting ~0 cost hundreds of nats of
+    holdout KL when it was not), and the mean fitted intercept, over the
+    units with a nonzero count, overshot by up to ~10^4 x (holdout KL ~2x
+    the pooled mean's). Holdout times are clipped to the training range (the spline's
     knots). The dispersion is chosen from 0.5 and 1-10 by log-likelihood,
     the time spline and time:treat are tested jointly (Wald, p < 0.05), and
     the model is refit on the selected terms. The KL uses the chosen
@@ -1099,8 +1140,9 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
         if final is None:
             return np.repeat(train_df[o].mean(), repeats=df.shape[0])
         # The linear predictor without the unit intercept (from a reference
-        # unit), plus each unit's own intercept, or the mean one if it was not
-        # in the fit (no training rows, or all-zero training counts)
+        # unit), plus each unit's own intercept; a unit that was not in the
+        # fit (no training rows, or all-zero training counts) gets the
+        # pooled training mean count
         df = df.assign(
             uid=df["id"].astype(str),
             time=df["time"].clip(lower=fit_df["time"].min(), upper=fit_df["time"].max())
@@ -1111,9 +1153,10 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
             np.log(np.asarray(final.predict(df.iloc[[0] * len(units)].assign(uid=units)))),
             index=units
         )
+        in_fit = df["uid"].isin(units).to_numpy()
         eta = (np.log(np.asarray(final.predict(df.assign(uid=ref)))) - intercept[ref]
-               + df["uid"].map(intercept).fillna(intercept.mean()).to_numpy())
-        return np.exp(eta)
+               + df["uid"].map(intercept).fillna(0.0).to_numpy())
+        return np.where(in_fit, np.exp(eta), train_df[o].mean())
 
     scores, ok = _score_nb(
         o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], predict,
