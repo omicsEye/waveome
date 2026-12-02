@@ -162,14 +162,16 @@ def check_scores():
 def check_fit_failures():
     m = make_metrics(0, {"glm": {o: "" for o in ["y1", "y2", "y3", "y4"]},
                          "lasso": {o: "time" for o in ["y1", "y2", "y3", "y4"]}})
-    assert len(agg.fit_failures(m)) == 0  # no method records a fit status
+    assert len(agg.fit_failures(m)) == 0  # no row records a fit status
     m["fit_status"] = None
     m.loc[m.model == "glm", "fit_status"] = ["ok", "no_fit", "wald_failed", "ok"]
-    f = agg.fit_failures(m)
-    assert f.model.tolist() == ["glm"], f  # lasso records none
-    r = f.iloc[0]
-    assert (r.n_fits, r.no_fit, r.wald_failed, r.failure_rate) == (4, 1, 1, 0.5)
-    print("[ok] failed fits counted per setting and method, only where recorded")
+    m.loc[m.model == "lasso", "fit_status"] = ["ok", "nonfinite", "error:ValueError", "ok"]
+    f = agg.fit_failures(m).set_index("model")
+    assert sorted(f.index) == ["glm", "lasso"], f
+    g, la = f.loc["glm"], f.loc["lasso"]
+    assert (g.n_fits, g.no_fit, g.wald_failed, g.nonfinite, g.error, g.failure_rate) == (4, 1, 1, 0, 0, 0.5)
+    assert (la.n_fits, la.no_fit, la.nonfinite, la.error, la.failure_rate) == (4, 0, 1, 1, 0.5)
+    print("[ok] failed fits counted per setting, method and kind, only where recorded")
 
 
 def check_end_to_end():

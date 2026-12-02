@@ -28,7 +28,11 @@ anything; its GAM could not test treat or treat x time. Checked here:
      their own SD (the lasso's training residual SD; the GP's predictive
      SD) and MSE with their mean count, and NB-ARD's MSE uses its mean
      count (exp(m + v/2) of its latent), on the shared lm_design (no unit x
-     unit columns).
+     unit columns);
+  10. a fit that fails (NB-ARD or ARD with non-finite predictions, a
+     constant training outcome) is flagged, makes no calls and is scored
+     with the training-mean fallback, and a fit that raises becomes an
+     "error:" row rather than losing the cell.
 
 No pytest in this environment, so this runs directly:
 
@@ -145,16 +149,16 @@ def check_gam_sparse_units():
     zero = (ho.id == zero_unit).to_numpy()
     ho = pd.concat([ho, ho[zero].assign(id=tr.id.max() + 2)])
     hd = {"y1": {k: np.concatenate([v, v[zero]]) for k, v in hd["y1"].items()}}
-    seen, kl = [], h.calc_kl_all
-    h.calc_kl_all = lambda *a, **k: seen.append(k) or kl(*a, **k)
+    seen, kl = [], h.calc_kl_nb
+    h.calc_kl_nb = lambda *a: seen.append(a) or kl(*a)
     try:
         out = h.fit_nb_gam("y1", tr, ho, td, hd)
     finally:
-        h.calc_kl_all = kl
+        h.calc_kl_nb = kl
     assert out["status"] == "ok", out
     assert np.isfinite([out[k] for k in ["train_kl", "holdout_kl", "train_mse", "holdout_mse"]]).all(), out
     # Both get the mean intercept, not a prediction of ~0
-    hat = np.asarray(seen[1]["y_pred"])
+    hat = np.asarray(seen[1][3])
     as_zero = hat[np.flatnonzero(zero)]
     as_new = hat[len(zero) + np.arange(zero.sum())]
     assert np.allclose(as_zero, as_new) and (as_zero > 0.1).all(), (as_zero, as_new)
@@ -167,32 +171,32 @@ def check_kl_dispersion():
     it selected (the same for train and holdout), and that KL is lower than
     with dispersion 1."""
     tr, ho, td, hd = nb_data(n_units=60, curve=0.6, alpha=5.0)
-    kl = h.calc_kl_all
+    kl = h.calc_kl_nb
     for fit in [h.fit_nb_glm, h.fit_nb_gam]:
         seen = []
-        h.calc_kl_all = lambda *a, **k: seen.append(k) or kl(*a, **k)
+        h.calc_kl_nb = lambda *a: seen.append(a) or kl(*a)
         try:
             out = fit("y1", tr, ho, td, hd)
         finally:
-            h.calc_kl_all = kl
+            h.calc_kl_nb = kl
         assert out["status"] == "ok", out
-        alphas = {k["alpha"] for k in seen}
+        alphas = {a[4] for a in seen}
         assert len(seen) == 2 and len(alphas) == 1 and alphas.pop() >= 3, seen
-        at_one = kl(**{**seen[1], "alpha": 1.0})
+        at_one = kl(*seen[1][:4], 1.0)
         assert out["holdout_kl"] < at_one, (out["holdout_kl"], at_one)
         print(f"[ok] {fit.__name__} scores its KL at its selected dispersion "
-              f"{seen[1]['alpha']} (holdout KL {out['holdout_kl']:.1f}, {at_one:.1f} at 1)")
+              f"{seen[1][4]} (holdout KL {out['holdout_kl']:.1f}, {at_one:.1f} at 1)")
     # The grid reaches the sweep's lowest dispersion, 0.5 (the GAM's unit
     # intercepts leave the dispersion to the counts; the GLM's dispersion
     # also absorbs the unit effects it leaves out)
     tr, ho, td, hd = nb_data(n_units=60, curve=0.6, alpha=0.5)
     seen = []
-    h.calc_kl_all = lambda *a, **k: seen.append(k) or kl(*a, **k)
+    h.calc_kl_nb = lambda *a: seen.append(a) or kl(*a)
     try:
         out = h.fit_nb_gam("y1", tr, ho, td, hd)
     finally:
-        h.calc_kl_all = kl
-    assert out["status"] == "ok" and seen[1]["alpha"] == 0.5, (out, seen[1]["alpha"])
+        h.calc_kl_nb = kl
+    assert out["status"] == "ok" and seen[1][4] == 0.5, (out, seen[1][4])
     print("[ok] fit_nb_gam selects dispersion 0.5 when the data have it")
 
 
@@ -323,6 +327,64 @@ def check_lasso_ard():
           "NB-ARD's MSE from its mean count")
 
 
+def check_failures_flagged():
+    """A fit that fails is flagged, makes no calls and is scored with the
+    training-mean fallback; an error in a fit becomes an "error:" row."""
+    import gpflow
+    tr, ho, td, hd = nb_data()
+    design = h.lm_design(tr, ho)
+    y = ho.y1.to_numpy(dtype=float)
+    nb_fallback = h.calc_kl_nb(hd["y1"]["n"], hd["y1"]["p"], y, np.full(len(y), tr.y1.mean()),
+                               h.FALLBACK_NB_ALPHA)
+
+    # NB-ARD whose latent means are NaN (as in ~1 in 5 small cells)
+    fit_model = h.fit_nb_ard
+
+    def nan_model(*a):
+        m = fit_model(*a)
+        f = m.predict_f
+        m.predict_f = lambda x, **k: tuple(v * np.nan for v in f(x, **k))
+        return m
+
+    h.fit_nb_ard = nan_model
+    try:
+        out = h.fit_nb_ard_baseline("y1", tr, ho, td, hd, design, 3)
+    finally:
+        h.fit_nb_ard = fit_model
+    assert out["status"] == "nonfinite" and out["features"] == "", out
+    assert np.isclose(out["holdout_kl"], nb_fallback), (out, nb_fallback)
+    assert np.isclose(out["holdout_mse"], np.mean((y - tr.y1.mean()) ** 2)), out
+
+    # ARD with a negative predictive variance (a near-singular fit)
+    predict_y = gpflow.models.GPR.predict_y
+    gpflow.models.GPR.predict_y = lambda self, x, **k: (lambda m, v: (m, -v))(*predict_y(self, x, **k))
+    try:
+        out = h.fit_ard("y1", tr, ho, td, hd, design)
+    finally:
+        gpflow.models.GPR.predict_y = predict_y
+    z = np.log(tr.y1.to_numpy() + 1)
+    gauss_fallback = h.calc_kl_log_normal(hd["y1"]["n"], hd["y1"]["p"], y, z.mean(), np.std(z))
+    assert out["status"] == "nonfinite" and out["features"] == "", out
+    assert np.isclose(out["holdout_kl"], gauss_fallback), (out, gauss_fallback)
+
+    # A constant training outcome: the fallbacks' SD is 0, the KL finite
+    zero = tr.assign(y1=0.0)
+    for fit in [h.fit_mixed, h.fit_lasso]:
+        out = fit("y1", zero, ho, td, hd)
+        assert out["features"] == "" and np.isfinite(out["holdout_kl"]), (fit.__name__, out)
+
+    # An error in a fit, and in waveome's scoring
+    def broken(o, *a):
+        raise ValueError("boom")
+    out = h.run_baseline(broken, "y1", tr, ho, td, hd)
+    assert out["status"] == "error:ValueError" and out["features"] == "", out
+    assert all(np.isnan(out[k]) for k in h.SCORE_KEYS), out
+    out = h.score_waveome(None, "y1", tr, ho, td, hd, ["id", "treat", "time"])
+    assert out["status"].startswith("error:") and np.isnan(out["holdout_kl"]), out
+    print("[ok] failed fits flagged, no calls, scored with the training-mean fallback; "
+          "errors become error rows")
+
+
 def main():
     check_regeneration()
     check_glm_selects()
@@ -333,6 +395,7 @@ def main():
     check_failed_fits()
     check_mixed()
     check_lasso_ard()
+    check_failures_flagged()
     print("\nall checks passed")
 
 

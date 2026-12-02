@@ -27,6 +27,7 @@ from sklearn.linear_model import LassoCV
 from sklearn.preprocessing import OneHotEncoder, PolynomialFeatures, StandardScaler
 from sklearn.utils._testing import ignore_warnings
 from statsmodels.formula.api import glm, mixedlm
+from statsmodels.regression.mixed_linear_model import MixedLMResultsWrapper
 from statsmodels.tools.sm_exceptions import ConvergenceWarning, MissingDataError
 from tqdm import tqdm
 
@@ -308,11 +309,6 @@ def test_ll(larger_model, smaller_model):
         val = -2 * (smaller_model.llf - larger_model.llf)
         return chi2.sf(x=val, df=df)
 
-def mean_squared_error(y_true, y_pred, y_int=None):
-    # Fill in missing predictions with training mean
-    y_pred[np.isnan(y_pred)] = y_int
-    return np.mean((y_true - y_pred) ** 2)
-
 def return_linear_terms(m_time, m_intercept, m_fe, df, cutoff=0.05):
     # Random effects: a time slope, else an intercept, else none, each kept
     # when a likelihood-ratio test prefers it to the next simpler structure
@@ -366,7 +362,7 @@ def get_mixed_preds(mod, x_input):
     see gets random effects of 0. (This once multiplied the random intercept
     by the unit's id number.)"""
     preds = np.asarray(mod.predict(x_input), dtype=float)
-    if hasattr(mod, "random_effects"):
+    if isinstance(mod, MixedLMResultsWrapper):
         re = pd.DataFrame(mod.random_effects).T
         for name in re.columns:
             b = x_input["id"].map(re[name]).fillna(0.0).to_numpy(dtype=float)
@@ -380,7 +376,7 @@ def mixed_pred_sd(mod, x_input):
     residual SD, plus, for a unit the fit did not see (whose random effects
     are unknown, not 0), the random effects' variance at its covariates."""
     var = np.full(len(x_input), float(mod.scale))
-    if hasattr(mod, "random_effects"):
+    if isinstance(mod, MixedLMResultsWrapper):
         cov = mod.cov_re
         z = np.column_stack([
             x_input[name].to_numpy(dtype=float) if name in ("time", "treat")
@@ -406,8 +402,10 @@ def fit_mixed(o, train_df, holdout_df, train_dict, holdout_dict):
     used a density of log(y + 1), whose mean was a count and whose SD was the
     raw counts'.)
 
-    Returns the features, train/holdout KL and MSE, and a status: "ok" or
-    "no_fit" (no model; the training mean and SD of log(y + 1)).
+    Returns the features, train/holdout KL and MSE, and a status: "ok",
+    "no_fit" (no model) or "nonfinite" (non-finite predictions); a failed
+    fit makes no calls and is scored with the training mean and SD of
+    log(y + 1).
     """
     def log_scale(df):
         return df.assign(**{o: np.log(df[o] + 1)}).astype({"id": str})
@@ -418,110 +416,79 @@ def fit_mixed(o, train_df, holdout_df, train_dict, holdout_dict):
     except Exception:
         best, feats = None, []
 
-    out = {"features": ",".join(feats), "status": "ok" if best is not None else "no_fit"}
-    for part, df, true in [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)]:
+    def mu_sd(part, df):
         lm_df = log_scale(df)
-        if best is None:
-            mu = np.full(len(df), lm_train_df[o].mean())
-            sd = np.full(len(df), lm_train_df[o].std())
-        else:
-            mu, sd = get_mixed_preds(best, lm_df), mixed_pred_sd(best, lm_df)
-        y = df[o].to_numpy(dtype=float)
-        out[f"{part}_kl"] = calc_kl_log_normal(true[o]["n"], true[o]["p"], y, mu, sd)
-        out[f"{part}_mse"] = float(np.mean((y - log_normal_count_mean(mu, sd)) ** 2))
-    return out
+        return get_mixed_preds(best, lm_df), mixed_pred_sd(best, lm_df)
+
+    scores, ok = _score_log_normal(
+        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)],
+        None if best is None else mu_sd, lm_train_df[o].to_numpy(dtype=float))
+    status = "no_fit" if best is None else ("ok" if ok else "nonfinite")
+    # A failed fit makes no calls
+    return {"features": ",".join(feats) if ok else "", "status": status, **scores}
 
 
-def calc_kl_all(n, p, x, y, est_m, m_type, log_y=False, y_pred = None, y_std = None,
-                alpha=1.0):
-    from scipy.special import kl_div
-    from scipy.stats import nbinom, norm
-
-    # Get prob of observations under true distribution
-    p_x = true_pmf(n, p, y)
-
-    # Transform outcome if on log scale
-    if log_y:
-        y_trans = np.log(y + 1)
-    else:
-        y_trans = y
-
-    if m_type == "gp":
-        q_x = np.exp(est_m.predict_log_density(
-            (
-                tf.convert_to_tensor(x),
-                tf.convert_to_tensor(y_trans.values[:, None])
-            )
-        ))
-        q_x[np.isnan(q_x)] = 0
-        q_x[np.isinf(q_x)] = 1
-    elif m_type == "mixed":
-        if y_pred is None:
-            mus = get_mixed_preds(est_m, x)
-            if hasattr(est_m.model, "get_scale"):
-                scale = np.sqrt(est_m.model.get_scale(
-                    fe_params=est_m.fe_params,
-                    cov_re=est_m.cov_re,
-                    vcomp=est_m.vcomp
-                ))
-            else:
-                scale = np.sqrt(est_m.model.scale)
-        else:
-            mus = y_pred
-            scale = y_std
-        scale += 1e-6
-        q_x = norm.pdf(x=y_trans, loc=mus, scale=scale)
-
-    elif m_type == "glm":
-        if y_pred is None:
-            nb_preds = est_m.predict(x)
-        else:
-            nb_preds = y_pred
-
-        # alpha is the NB dispersion. (This once read est_m.k_constant, which
-        # is statsmodels' count of constant columns, so it was always 1.)
-        nb_sig2 = nb_preds + alpha * nb_preds ** 2 +  1e-6
-        nb_p = nb_preds / nb_sig2 + 1e-6
-        nb_n = nb_preds ** 2 / (nb_sig2 - nb_preds) + 1e-6
-        q_x = nbinom(n=nb_n, p=nb_p).pmf(y_trans)
-    elif m_type == "gam":
-        # gam_preds = est_m.predict(
-        #     exog = x[["id", "treat"]],
-        #     exog_smooth = x["time"]
-        # )
-        gam_preds = y_pred
-        nb_sig2 = gam_preds + alpha * gam_preds ** 2 + 1e-6
-        nb_p = gam_preds / nb_sig2 + 1e-6
-        nb_n = gam_preds ** 2 / (nb_sig2 - gam_preds) + 1e-6
-        q_x = nbinom(n=nb_n, p=nb_p).pmf(y_trans)
-    elif m_type == "lasso":
-        # mus = est_m.predict(x)
-        mus = y_pred
-        scale = np.std(
-            y_trans - mus
-        ) + 1e-6
-        q_x = norm.pdf(x=y_trans, loc=mus, scale=scale)
-    else:
-        ValueError("Unknown m_type requested.")
-
-    # Truncate probabilities (p_x already is, in true_pmf)
-    q_x[q_x <= 0] = 0.001
-    q_x[q_x >= 1] = 0.999
-    # q_x[np.isnan(q_x)] = np.nanmax(q_x)
-
-    # return np.sum(kl_div(p_x, q_x))
-    return np.mean(np.log(p_x / q_x))
+# Each observation's log probability under a method is floored here, the
+# same for every method, so that no single row makes a cell's KL infinite
+# (it only stands in for an underflow)
+LOG_FLOOR = np.log(1e-300)
+# A fit that fails predicts the training mean count, as an NB with this
+# dispersion (as fit_nb_glm does when no dispersion fits)
+FALLBACK_NB_ALPHA = 1.0
 
 
-def true_pmf(n, p, y):
-    """Probability of each count under the true NB, floored as the KL always
-    has (an underflow to 0 counts as 0.001), so every method's KL in a cell
-    shares the same true-model term."""
+def true_log_pmf(n, p, y):
+    """log P(y) under the true NB: the term every method's KL shares."""
     from scipy.stats import nbinom
-    p_x = np.asarray(nbinom(n=n, p=p).pmf(y), dtype=float)
-    p_x[p_x <= 0] = 0.001
-    p_x[p_x >= 1] = 0.999
-    return p_x
+    return nbinom.logpmf(np.asarray(y, dtype=float), n, p)
+
+
+def kl_from_log_prob(n, p, y, log_q):
+    """KL: the mean over the observations of log p_true(y) - log q(y), each
+    log q floored at LOG_FLOOR, the same for every method. (Each method once
+    had its own floor: the NB ones replaced q = 0 with 0.001 but let a
+    subnormal q through, giving an infinite KL, and the Gaussian ones
+    floored at 1e-300.) A NaN log q gives a NaN KL; the fits flag those
+    first."""
+    log_q = np.maximum(np.asarray(log_q, dtype=float), LOG_FLOOR)
+    return float(np.mean(true_log_pmf(n, p, y) - log_q))
+
+
+def nb_log_prob(y, mu, alpha):
+    """log P(y) under an NB with mean mu and dispersion alpha (variance
+    mu + alpha mu^2)."""
+    from scipy.stats import nbinom
+    size = 1.0 / alpha
+    return nbinom.logpmf(np.asarray(y, dtype=float), size,
+                         size / (size + np.asarray(mu, dtype=float)))
+
+
+def calc_kl_nb(n, p, y, mu, alpha):
+    """KL of an NB model with mean mu and dispersion alpha (GLM, GAM, and
+    the fallback of a fit that fails)."""
+    return kl_from_log_prob(n, p, y, nb_log_prob(y, mu, alpha))
+
+
+def _score_nb(o, parts, hat_of, alpha, train_mean):
+    """KL and MSE of an NB model with dispersion alpha whose mean count on a
+    data frame is hat_of(df), on each (part, df, true). If any mean is
+    non-finite, every part is scored with the fallback of a failed fit (the
+    training mean count, dispersion FALLBACK_NB_ALPHA).
+
+    Returns the scores and whether the model's own predictions were used.
+    """
+    with np.errstate(over="ignore", invalid="ignore"):
+        hats = {part: np.asarray(hat_of(df), dtype=float) for part, df, _ in parts}
+    ok = all(np.isfinite(hat).all() for hat in hats.values())
+    if not ok:
+        hats = {part: np.full(len(df), train_mean) for part, df, _ in parts}
+        alpha = FALLBACK_NB_ALPHA
+    out = {}
+    for part, df, true in parts:
+        y = df[o].to_numpy(dtype=float)
+        out[f"{part}_kl"] = calc_kl_nb(true[o]["n"], true[o]["p"], y, hats[part], alpha)
+        out[f"{part}_mse"] = float(np.mean((y - hats[part]) ** 2))
+    return out, ok
 
 
 def log_count_prob(y, mu, sd):
@@ -544,13 +511,84 @@ def log_count_prob(y, mu, sd):
 
 
 def calc_kl_log_normal(n, p, y, mu, sd):
-    """KL (mean log p_true / q over the observations) of a Gaussian model of
-    log(y + 1) with mean mu and sd, on the count scale like the NB models: q
-    is the probability of each observed count (log_count_prob). calc_kl_all's
-    Gaussian branches used a density of log(y + 1) as q, which is on another
-    scale from the true count pmf and put these methods ~0.3-1.5 nats per
-    observation ahead of the NB methods."""
-    return float(np.mean(np.log(true_pmf(n, p, y)) - log_count_prob(y, mu, sd)))
+    """KL of a Gaussian model of log(y + 1) with mean mu and sd, on the count
+    scale like the NB models: q is the probability of each observed count
+    (log_count_prob). (A density of log(y + 1) was once used as q, which is
+    on another scale from the true count pmf and put these methods ~0.3-1.5
+    nats per observation ahead of the NB methods.) sd is floored at 1e-6: a
+    constant training outcome gives sd 0."""
+    sd = np.maximum(np.asarray(sd, dtype=float), 1e-6)
+    return kl_from_log_prob(n, p, y, log_count_prob(y, mu, sd))
+
+
+def _score_log_normal(o, parts, mu_sd, z_train):
+    """KL and MSE of a Gaussian model of log(y + 1) on each (part, df, true):
+    the KL on the count scale (calc_kl_log_normal), the MSE of the model's
+    mean count. mu_sd(part, df) gives the model's mean and SD of log(y + 1);
+    None means there is no model. With no model, or if any prediction (or
+    mean count) is non-finite, every part is scored with the training mean
+    and SD of log(y + 1) instead.
+
+    Returns the scores and whether the model's own predictions were used.
+    """
+    preds = None
+    if mu_sd is not None:
+        preds = {}
+        with np.errstate(over="ignore", invalid="ignore"):
+            for part, df, _ in parts:
+                mu, sd = (np.asarray(v, dtype=float) for v in mu_sd(part, df))
+                hat = log_normal_count_mean(mu, np.maximum(sd, 1e-6))
+                preds[part] = (mu, sd, hat)
+        if not all(np.isfinite(np.r_[mu, sd, hat]).all() for mu, sd, hat in preds.values()):
+            preds = None
+    out = {}
+    for part, df, true in parts:
+        y = df[o].to_numpy(dtype=float)
+        if preds is None:
+            mu, sd = np.full(len(df), z_train.mean()), np.full(len(df), np.std(z_train))
+            hat = log_normal_count_mean(mu, np.maximum(sd, 1e-6))
+        else:
+            mu, sd, hat = preds[part]
+        out[f"{part}_kl"] = calc_kl_log_normal(true[o]["n"], true[o]["p"], y, mu, sd)
+        out[f"{part}_mse"] = float(np.mean((y - hat) ** 2))
+    return out, preds is not None
+
+
+def gp_log_prob(model, x, y):
+    """Each observation's log predictive probability under a GP model with
+    a count likelihood (waveome, NB-ARD)."""
+    return model.predict_log_density((
+        tf.convert_to_tensor(np.asarray(x), dtype=tf.dtypes.double),
+        tf.convert_to_tensor(np.asarray(y, dtype=float).reshape(-1, 1), dtype=tf.dtypes.double),
+    )).numpy().ravel()
+
+
+def score_nb_gp(model, o, parts, train_mean):
+    """KL and MSE of an NB GP (waveome, NB-ARD) on each (part, x, df, true):
+    the KL from its predictive count pmf (gp_log_prob), the MSE from its mean
+    count (nb_gp_mean_count). If any of these is non-finite, every part is
+    scored with the fallback of a failed fit: the training mean count, as an
+    NB with dispersion FALLBACK_NB_ALPHA. (A non-finite probability once
+    counted as 0.001, silently.)
+
+    Returns the scores and whether the model's own predictions were used.
+    """
+    preds = {}
+    with np.errstate(over="ignore", invalid="ignore"):
+        for part, x, df, _ in parts:
+            preds[part] = (gp_log_prob(model, x, df[o]), nb_gp_mean_count(model, x))
+    ok = all(np.isfinite(np.r_[lq, hat]).all() for lq, hat in preds.values())
+    out = {}
+    for part, x, df, true in parts:
+        y = df[o].to_numpy(dtype=float)
+        if ok:
+            log_q, hat = preds[part]
+        else:
+            hat = np.full(len(df), train_mean)
+            log_q = nb_log_prob(y, hat, FALLBACK_NB_ALPHA)
+        out[f"{part}_kl"] = kl_from_log_prob(true[o]["n"], true[o]["p"], y, log_q)
+        out[f"{part}_mse"] = float(np.mean((y - hat) ** 2))
+    return out, ok
 
 
 def log_normal_count_mean(mu, sd):
@@ -564,7 +602,7 @@ def nb_gp_mean_count(model, x):
     E[exp(f)] = exp(m + v/2) over the latent f ~ N(m, v): the point
     prediction scored by MSE, as for the models of log(y + 1). (predict_y's
     mean is exp(m), which leaves out the latent variance.) A non-finite
-    prediction is NaN, which mean_squared_error fills with its y_int."""
+    prediction is NaN; score_nb_gp then scores the fit as failed."""
     if not isinstance(model.likelihood, waveome.likelihoods.NegativeBinomial):
         raise TypeError(f"nb_gp_mean_count needs waveome's NB likelihood, not {type(model.likelihood)}")
     m, v = model.predict_f(tf.convert_to_tensor(np.asarray(x), dtype=tf.dtypes.double))
@@ -663,18 +701,6 @@ def design_terms(names):
     return [re.sub(" ", "*", y) for y in set(re.sub(r"_\d+(?:\.0)?", "", x) for x in names)]
 
 
-def _score_log_normal(o, part_data, mu_sd):
-    """KL on the count scale and MSE of the mean count, for a Gaussian model
-    of log(y + 1): {part}_kl and {part}_mse for each (part, df, true)."""
-    out = {}
-    for part, df, true in part_data:
-        mu, sd = mu_sd(part, df)
-        y = df[o].to_numpy(dtype=float)
-        out[f"{part}_kl"] = calc_kl_log_normal(true[o]["n"], true[o]["p"], y, mu, sd)
-        out[f"{part}_mse"] = float(np.mean((y - log_normal_count_mean(mu, sd)) ** 2))
-    return out
-
-
 def fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     """Lasso (LassoCV) of log(y + 1) for outcome `o` on the lm_design
     columns; features are the terms with |coefficient| > 0.01.
@@ -685,8 +711,10 @@ def fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     (calc_kl_log_normal); the MSE uses its mean count. (The KL once used a
     density of log(y + 1), with the SD of the residuals being scored.)
 
-    Returns the features, train/holdout KL and MSE, and a status: "ok" or
-    "no_fit" (LassoCV failed; the training mean and SD of log(y + 1)).
+    Returns the features, train/holdout KL and MSE, and a status: "ok",
+    "no_fit" (LassoCV failed) or "nonfinite" (non-finite predictions); a
+    failed fit makes no calls and is scored with the training mean and SD
+    of log(y + 1).
     """
     x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
     z = np.log(train_df[o].to_numpy(dtype=float) + 1)
@@ -694,21 +722,18 @@ def fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
         lcv = LassoCV().fit(x_train, z)
     except Exception:
         lcv = None
-    if lcv is None:
-        status, features = "no_fit", []
-        sd = np.std(z)
-    else:
-        status = "ok"
-        features = design_terms(names[np.abs(lcv.coef_) > 0.01])
-        sd = np.std(z - lcv.predict(x_train)) + 1e-6
     x = {"train": x_train, "holdout": x_holdout}
 
     def mu_sd(part, df):
-        mu = np.full(len(df), z.mean()) if lcv is None else lcv.predict(x[part])
-        return mu, np.full(len(df), sd)
+        sd = np.std(z - lcv.predict(x_train)) + 1e-6
+        return lcv.predict(x[part]), np.full(len(df), sd)
 
-    return {"features": ",".join(features), "status": status, **_score_log_normal(
-        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], mu_sd)}
+    scores, ok = _score_log_normal(
+        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)],
+        None if lcv is None else mu_sd, z)
+    status = "no_fit" if lcv is None else ("ok" if ok else "nonfinite")
+    features = design_terms(names[np.abs(lcv.coef_) > 0.01]) if status == "ok" else []
+    return {"features": ",".join(features), "status": status, **scores}
 
 
 def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
@@ -723,8 +748,9 @@ def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     MSE exp of the predictive mean, the median of y + 1.)
 
     Returns the features, train/holdout KL and MSE, and a status: "ok" or
-    "no_fit" (non-finite predictions; the training mean and SD of
-    log(y + 1)).
+    "nonfinite" (non-finite predictions, e.g. a negative predictive variance
+    from a near-singular fit): no calls, and scored with the training mean
+    and SD of log(y + 1).
     """
     x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
     z = np.log(train_df[o].to_numpy(dtype=float) + 1)
@@ -742,21 +768,19 @@ def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     except Exception:
         pass  # as before: keep the hyperparameters reached
     ls = gp.kernel.lengthscales.numpy()
-    features = design_terms(names[(ls < 6) & (ls > 0.01)])
-
-    pred = {}
-    for part, x in [("train", x_train), ("holdout", x_holdout)]:
-        m, v = gp.predict_y(x)
-        pred[part] = (m.numpy().ravel(), np.sqrt(v.numpy().ravel()))
-    status = "ok" if all(np.isfinite(np.r_[m, sd]).all() for m, sd in pred.values()) else "no_fit"
+    x = {"train": x_train, "holdout": x_holdout}
 
     def mu_sd(part, df):
-        if status == "no_fit":
-            return np.full(len(df), z.mean()), np.full(len(df), np.std(z))
-        return pred[part]
+        m, v = gp.predict_y(x[part])
+        # A negative predictive variance (a near-singular fit) gives NaN
+        with np.errstate(invalid="ignore"):
+            return m.numpy().ravel(), np.sqrt(v.numpy().ravel())
 
-    return {"features": ",".join(features), "status": status, **_score_log_normal(
-        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], mu_sd)}
+    scores, ok = _score_log_normal(
+        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], mu_sd, z)
+    # A fit with non-finite predictions makes no calls
+    features = design_terms(names[(ls < 6) & (ls > 0.01)]) if ok else []
+    return {"features": ",".join(features), "status": "ok" if ok else "nonfinite", **scores}
 
 
 def fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict, design=None,
@@ -766,25 +790,54 @@ def fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict, desig
     nb_ard_inducing_points with the cell's seed); features are the terms
     whose lengthscale is in (0.01, 6).
 
-    The KL is calc_kl_all's, from the model's predictive count pmf. The MSE
-    uses the model's mean count (nb_gp_mean_count, as for waveome). (It once
+    Scored by score_nb_gp, as waveome is: the KL from the model's predictive
+    count pmf, the MSE from its mean count (nb_gp_mean_count). (The MSE once
     used exp of predict_y's mean, an exponentiated count.)
 
-    Returns the features, train/holdout KL and MSE, and status "ok".
+    Returns the features, train/holdout KL and MSE, and a status: "ok" or
+    "nonfinite" (non-finite predictions, as in ~1 in 5 small cells: no
+    calls, and scored as the training mean count).
     """
     x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
     inducing, train_inducing = nb_ard_inducing_points(x_train, random_seed)
     model = fit_nb_ard(x_train, train_df[o].values, inducing, train_inducing)
     ls = model.kernel.lengthscales.numpy()
-    out = {"features": ",".join(design_terms(names[(ls < 6) & (ls > 0.01)])), "status": "ok"}
-    for part, df, x, true in [("train", train_df, x_train, train_dict),
-                              ("holdout", holdout_df, x_holdout, holdout_dict)]:
-        hat = nb_gp_mean_count(model, x)
-        hat[np.isnan(hat)] = train_df[o].mean()
-        out[f"{part}_kl"] = calc_kl_all(
-            n=true[o]["n"], p=true[o]["p"], x=x, y=df[o], est_m=model, m_type="gp")
-        out[f"{part}_mse"] = float(np.mean((df[o].to_numpy(dtype=float) - hat) ** 2))
-    return out
+    scores, ok = score_nb_gp(
+        model, o, [("train", x_train, train_df, train_dict), ("holdout", x_holdout, holdout_df, holdout_dict)],
+        train_df[o].mean())
+    # A fit with non-finite predictions makes no calls
+    features = design_terms(names[(ls < 6) & (ls > 0.01)]) if ok else []
+    return {"features": ",".join(features), "status": "ok" if ok else "nonfinite", **scores}
+
+SCORE_KEYS = ["train_kl", "holdout_kl", "train_mse", "holdout_mse"]
+
+
+def run_baseline(fit, *args):
+    """fit(*args), or, if it raises, a failed row: status "error:<type>", no
+    calls, NaN scores. One baseline's error must not lose a cell after the
+    hours of waveome's fit and permutation before it."""
+    try:
+        return fit(*args)
+    except Exception as exc:  # noqa: BLE001 - recorded in the row
+        print(f"{fit.__name__} {args[0]}: {type(exc).__name__}: {exc}")
+        return {"features": "", "status": f"error:{type(exc).__name__}",
+                **{k: np.nan for k in SCORE_KEYS}}
+
+
+def score_waveome(model, o, train_df, holdout_df, train_dict, holdout_dict, input_names):
+    """waveome's KL and MSE for outcome `o` (score_nb_gp) and a status: "ok",
+    "nonfinite" (non-finite predictions; scored as the training mean count),
+    or "error:<type>" (scoring raised; NaN scores)."""
+    try:
+        scores, ok = score_nb_gp(
+            model, o, [("train", train_df[input_names], train_df, train_dict),
+                       ("holdout", holdout_df[input_names], holdout_df, holdout_dict)],
+            train_df[o].mean())
+        return {**scores, "status": "ok" if ok else "nonfinite"}
+    except Exception as exc:  # noqa: BLE001 - recorded in the row
+        print(f"waveome scoring {o}: {type(exc).__name__}: {exc}")
+        return {**{k: np.nan for k in SCORE_KEYS}, "status": f"error:{type(exc).__name__}"}
+
 
 # Wrap everything in a large function
 @ignore_warnings(category=ConvergenceWarning)
@@ -958,24 +1011,17 @@ def fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict):
                 except Exception:
                     pass  # keep the full model
 
-    out = {"features": ",".join(features), "status": status}
-    for part, df, true in [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)]:
+    def hat_of(df):
         if final is None:
-            hat = np.repeat(train_df[o].mean(), repeats=df.shape[0])
-        else:
-            hat = final.predict(df)
-        out[f"{part}_kl"] = calc_kl_all(
-            n=true[o]["n"],
-            p=true[o]["p"],
-            x=df[["id", "treat", "time"]],
-            y=df[o],
-            est_m=None,
-            m_type="glm",
-            y_pred=hat,
-            alpha=1 if best_alpha is None else best_alpha
-        )
-        out[f"{part}_mse"] = mean_squared_error(y_true=df[o], y_pred=hat)
-    return out
+            return np.repeat(train_df[o].mean(), repeats=df.shape[0])
+        return final.predict(df)
+
+    scores, ok = _score_nb(
+        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], hat_of,
+        FALLBACK_NB_ALPHA if best_alpha is None else best_alpha, train_df[o].mean())
+    if not ok:
+        status, features = "nonfinite", []
+    return {"features": ",".join(features), "status": status, **scores}
 
 
 def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
@@ -1069,21 +1115,12 @@ def fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict):
                + df["uid"].map(intercept).fillna(intercept.mean()).to_numpy())
         return np.exp(eta)
 
-    out = {"features": ",".join(features), "status": status}
-    for part, df, true in [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)]:
-        hat = predict(df)
-        out[f"{part}_kl"] = calc_kl_all(
-            n=true[o]["n"],
-            p=true[o]["p"],
-            x=df[["id", "treat", "time"]],
-            y=df[o],
-            est_m=None,
-            m_type="gam",
-            y_pred=hat,
-            alpha=1 if best_alpha is None else best_alpha
-        )
-        out[f"{part}_mse"] = mean_squared_error(y_true=df[o], y_pred=hat)
-    return out
+    scores, ok = _score_nb(
+        o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], predict,
+        FALLBACK_NB_ALPHA if best_alpha is None else best_alpha, train_df[o].mean())
+    if not ok:
+        status, features = "nonfinite", []
+    return {"features": ",".join(features), "status": status, **scores}
 
 
 def run_simulation(
@@ -1104,8 +1141,8 @@ def run_simulation(
     # Create output dataframe
     output_df = input_df.copy()
     output_df["features"] = ""
-    # The baselines' fit status ("ok", "no_fit", "wald_failed"), for
-    # sim_aggregate.py's fit_failures.csv; waveome's rows have none
+    # Each fit's status ("ok", or how it failed: "no_fit", "wald_failed",
+    # "nonfinite", "error:<type>"), for sim_aggregate.py's fit_failures.csv
     output_df["fit_status"] = None
     output_df[["train_kl", "holdout_kl", "train_mse", "holdout_mse"]] = np.nan
 
@@ -1157,43 +1194,18 @@ def run_simulation(
             "features"
         ] = ",".join(v) if isinstance(v, list) else v
     
-    # KL-divergence and MSE for both training and holdout set
+    # KL-divergence and MSE for both training and holdout set. A failed fit
+    # keeps its candidate components: its calls come from the permutation
+    # tests, which handle failed refits themselves.
     for o in output_names:
-        gpp_train_kl = calc_kl_all(
-            n=train_dict[o]["n"],
-            p=train_dict[o]["p"],
-            x=train_df[input_names],
-            y=train_df[o],
-            est_m=gps_sim_pen.models[o],
-            m_type="gp"
-        )
-        gpp_train_mse = mean_squared_error(
-            y_true=train_df[o],
-            y_pred=nb_gp_mean_count(gps_sim_pen.models[o], train_df[input_names]),
-            y_int=train_df[o].mean()
-        )
+        pen_out = score_waveome(gps_sim_pen.models[o], o, train_df, holdout_df,
+                                train_dict, holdout_dict, input_names)
+        if pen_out["status"] != "ok":
+            print(f"GP penalized {o}: {pen_out['status']}")
         output_df.loc[
             (output_df["model"] == "waveome_penalized") & (output_df["output"] == o),
-            ["train_kl", "train_mse"]
-        ] = gpp_train_kl, gpp_train_mse
-        gpp_holdout_kl = calc_kl_all(
-            n=holdout_dict[o]["n"],
-            p=holdout_dict[o]["p"],
-            x=holdout_df[input_names],
-            y=holdout_df[o],
-            est_m=gps_sim_pen.models[o],
-            m_type="gp"
-        )
-        gpp_holdout_mse = mean_squared_error(
-            y_true=holdout_df[o],
-            y_pred=nb_gp_mean_count(gps_sim_pen.models[o], holdout_df[input_names]),
-            y_int=train_df[o].mean()
-
-        )
-        output_df.loc[
-            (output_df["model"] == "waveome_penalized") & (output_df["output"] == o),
-            ["holdout_kl", "holdout_mse"]
-        ] = gpp_holdout_kl, gpp_holdout_mse
+            SCORE_KEYS + ["fit_status"]
+        ] = [pen_out[k] for k in SCORE_KEYS + ["status"]]
 
     end_time = time.time()
     print(f"GP Penalized time: {end_time - start_time}")
@@ -1254,47 +1266,22 @@ def run_simulation(
             "features"
         ] = ",".join(v) if isinstance(v, list) else v
 
-    # KL-divergence and MSE for both training and holdout set
+    # KL-divergence and MSE for both training and holdout set. A failed fit
+    # makes no calls.
     for o in output_names:
-        gps_train_kl = calc_kl_all(
-            n=train_dict[o]["n"],
-            p=train_dict[o]["p"],
-            x=train_df[input_names],
-            y=train_df[o],
-            est_m=gps_sim_search.models[o],
-            # est_m=gps_sim_search.models[o]["models"][gps_sim_search.models[o]["best_model"]]["model"],
-            m_type="gp"
-        )
-        gps_train_mse = mean_squared_error(
-            y_true=train_df[o],
-            # y_pred=gps_sim_search.models[o]["models"][gps_sim_search.models[o]["best_model"]]["model"].predict_y(
-            #     tf.convert_to_tensor(train_df[input_names])
-            # )[0].numpy().flatten()
-            y_pred=nb_gp_mean_count(gps_sim_search.models[o], train_df[input_names]),
-            y_int=train_df[o].mean()
-        )
+        search_out = score_waveome(gps_sim_search.models[o], o, train_df, holdout_df,
+                                   train_dict, holdout_dict, input_names)
+        if search_out["status"] != "ok":
+            print(f"GP search {o}: {search_out['status']}")
+            search_out["features"] = ""
+        else:
+            search_out["features"] = output_df.loc[
+                (output_df["model"] == "waveome_search") & (output_df["output"] == o),
+                "features"].iloc[0]
         output_df.loc[
             (output_df["model"] == "waveome_search") & (output_df["output"] == o),
-            ["train_kl", "train_mse"]
-        ] = gps_train_kl, gps_train_mse
-        gps_holdout_kl = calc_kl_all(
-            n=holdout_dict[o]["n"],
-            p=holdout_dict[o]["p"],
-            x=holdout_df[input_names],
-            y=holdout_df[o],
-            est_m=gps_sim_search.models[o],
-            # est_m=gps_sim_search.models[o]["models"][gps_sim_search.models[o]["best_model"]]["model"],
-            m_type="gp"
-        )
-        gps_holdout_mse = mean_squared_error(
-            y_true=holdout_df[o], 
-            y_pred=nb_gp_mean_count(gps_sim_search.models[o], holdout_df[input_names]),
-            y_int=train_df[o].mean()
-        )
-        output_df.loc[
-            (output_df["model"] == "waveome_search") & (output_df["output"] == o),
-            ["holdout_kl", "holdout_mse"]
-        ] = gps_holdout_kl, gps_holdout_mse
+            ["features"] + SCORE_KEYS + ["fit_status"]
+        ] = [search_out[k] for k in ["features"] + SCORE_KEYS + ["status"]]
 
     end_time = time.time()
     print(f"GP search time: {end_time - start_time}")
@@ -1306,7 +1293,7 @@ def run_simulation(
     ###############################
     print("Mixed LM")
     for o in output_names:
-        mm_out = fit_mixed(o, train_df, holdout_df, train_dict, holdout_dict)
+        mm_out = run_baseline(fit_mixed, o, train_df, holdout_df, train_dict, holdout_dict)
         if mm_out["status"] != "ok":
             print(f"Mixed LM {o}: {mm_out['status']}")
         output_df.loc[
@@ -1324,7 +1311,7 @@ def run_simulation(
     #######################
     print("NB GLM")
     for o in output_names:
-        glm_out = fit_nb_glm(o, train_df, holdout_df, train_dict, holdout_dict)
+        glm_out = run_baseline(fit_nb_glm, o, train_df, holdout_df, train_dict, holdout_dict)
         if glm_out["status"] != "ok":
             print(f"NB GLM {o}: {glm_out['status']}")
         output_df.loc[
@@ -1342,7 +1329,7 @@ def run_simulation(
     ####################
     print("GAM")
     for o in output_names:
-        gam_out = fit_nb_gam(o, train_df, holdout_df, train_dict, holdout_dict)
+        gam_out = run_baseline(fit_nb_gam, o, train_df, holdout_df, train_dict, holdout_dict)
         if gam_out["status"] != "ok":
             print(f"NB GAM {o}: {gam_out['status']}")
         output_df.loc[
@@ -1359,10 +1346,15 @@ def run_simulation(
     # Then perform LASSO #
     ######################
     print("LASSO")
-    # The design matrix lasso, ARD and NB-ARD share
-    design = lm_design(train_df, holdout_df)
+    # The design matrix lasso, ARD and NB-ARD share (if it fails, each fit
+    # tries again and records the error)
+    try:
+        design = lm_design(train_df, holdout_df)
+    except Exception as exc:  # noqa: BLE001
+        print(f"lm_design: {type(exc).__name__}: {exc}")
+        design = None
     for o in output_names:
-        lasso_out = fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design)
+        lasso_out = run_baseline(fit_lasso, o, train_df, holdout_df, train_dict, holdout_dict, design)
         if lasso_out["status"] != "ok":
             print(f"LASSO {o}: {lasso_out['status']}")
         output_df.loc[
@@ -1380,7 +1372,7 @@ def run_simulation(
     #######################
     print("GP-ARD")
     for o in output_names:
-        ard_out = fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design)
+        ard_out = run_baseline(fit_ard, o, train_df, holdout_df, train_dict, holdout_dict, design)
         if ard_out["status"] != "ok":
             print(f"GP-ARD {o}: {ard_out['status']}")
         output_df.loc[
@@ -1398,7 +1390,7 @@ def run_simulation(
     ##########################
     print("NB-ARD")
     for o in output_names:
-        nb_ard_out = fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict,
+        nb_ard_out = run_baseline(fit_nb_ard_baseline, o, train_df, holdout_df, train_dict, holdout_dict,
                                          design, random_seed)
         output_df.loc[
             (output_df["model"] == "nb_ard") & (output_df["output"] == o),

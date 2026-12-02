@@ -16,8 +16,8 @@ Reads every cell pickle written by sim_waveome_hpc_run.py and writes, to
                       F1 and realized FDR, per setting, method, level and
                       outcome (outcome "all" pools the four)
   fit_failures.csv    per setting and method, how many fits failed, for the
-                      methods that record it (the baselines' fit_status); a
-                      failed fit makes no calls, which is scored as such
+                      every method (each row's fit_status); a failed fit
+                      makes no calls, which is scored as such
 
 Penalized variant (author's decisions, IMPLEMENTATION_PLAN frozen decision 5):
 draws are pooled over all replicates of a setting, one family per
@@ -246,20 +246,25 @@ def score(calls):
     return counts.sort_values(by + ["output"]).reset_index(drop=True)
 
 
+FAILURES = ["no_fit", "wald_failed", "nonfinite", "error"]
+
+
 def fit_failures(metrics):
-    """Fits per setting and method, and how many failed: "no_fit" (no model;
-    training-mean prediction) or "wald_failed" (a model, but no tests). Only
-    methods whose rows carry a fit_status; the others do not record one."""
-    cols = ["n_fits", "no_fit", "wald_failed", "failure_rate"]
+    """Fits per setting and method, and how many failed: "no_fit" (no model),
+    "wald_failed" (a model, but no tests), "nonfinite" (non-finite
+    predictions) or "error" (the fit raised; any "error:<type>"). A failed
+    fit makes no calls, and is scored with a training-mean fallback (NaN
+    scores after an error). Rows without a fit_status are left out."""
+    cols = ["n_fits"] + FAILURES + ["failure_rate"]
     if "fit_status" not in metrics:
         return pd.DataFrame(columns=SETTING + ["model"] + cols)
     m = metrics.dropna(subset=["fit_status"])
-    out = (m.assign(no_fit=m.fit_status == "no_fit", wald_failed=m.fit_status == "wald_failed")
+    kind = m.fit_status.astype(str).str.split(":").str[0]
+    out = (m.assign(**{f: kind == f for f in FAILURES})
            .groupby(SETTING + ["model"])
-           .agg(n_fits=("fit_status", "size"), no_fit=("no_fit", "sum"),
-                wald_failed=("wald_failed", "sum"))
+           .agg(n_fits=("fit_status", "size"), **{f: (f, "sum") for f in FAILURES})
            .reset_index())
-    out["failure_rate"] = (out.no_fit + out.wald_failed) / out.n_fits
+    out["failure_rate"] = out[FAILURES].sum(axis=1) / out.n_fits
     return out
 
 
@@ -304,10 +309,10 @@ def main():
     print(f"penalized tests: {len(tests)} with a p-value "
           f"({n_obs - len(tests)} observed statistics without a usable null)")
     if len(failures):
-        f = failures.groupby("model")[["n_fits", "no_fit", "wald_failed"]].sum()
-        f["failure_rate"] = (f.no_fit + f.wald_failed) / f.n_fits
-        print("failed fits (scored as no calls; per setting in fit_failures.csv; "
-              "the other methods do not record failures):")
+        f = failures.groupby("model")[["n_fits"] + FAILURES].sum()
+        f["failure_rate"] = f[FAILURES].sum(axis=1) / f.n_fits
+        print("failed fits (no calls; scored with a training-mean fallback; per "
+              "setting in fit_failures.csv):")
         print(f.round(3).to_string())
     pooled = scores[scores.output == "all"]
     summ = (pooled.groupby(["level", "method"])[["tp", "fp", "fn", "tn"]].sum())

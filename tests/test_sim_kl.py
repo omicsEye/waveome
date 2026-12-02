@@ -1,18 +1,24 @@
-"""The simulation's KL for models fit to log(y + 1) is on the count scale.
+"""The simulation's KL: one log-space score, on the count scale, for every
+method.
 
-calc_kl_all's Gaussian branches (mixed_lm, lasso, ARD) used a density of
+The Gaussian methods (mixed_lm, lasso, ARD) once used a density of
 log(y + 1) as the model's probability of each count, against the true count
-pmf, so those methods' KL came out ~0.3-1.5 nats per observation too low,
-often below 0 (better than the true model). Checked here:
+pmf, so their KL came out ~0.3-1.5 nats per observation too low, often below
+0 (better than the true model); and each family floored improbable rows its
+own way (the NB one let a subnormal probability through, an infinite KL).
+Checked here:
 
   1. log_count_prob is a probability: it sums to 1 over the counts, matches
      the plain CDF difference where that is accurate, and stays finite and
      decreasing far into the tail, where the CDF difference cancels to 0;
   2. on counts from a known NB, a well-fit Gaussian of log(y + 1) scores a
-     positive KL with calc_kl_log_normal, where calc_kl_all's Gaussian
-     branch scores it below 0;
+     positive KL with calc_kl_log_normal, where a density of log(y + 1)
+     scores it below 0;
   3. log_normal_count_mean is the mean count of the model;
-  4. true_pmf leaves calc_kl_all's NB scores unchanged;
+  4. nb_log_prob is the NB log pmf with mean mu and dispersion alpha, and
+     every method's log probability is floored at the same LOG_FLOOR: an
+     underflowing (or zero) probability gives a finite KL, the same for an
+     NB and a Gaussian model; a zero SD gives a finite KL;
   5. nb_gp_mean_count is the NB GP's mean count, exp(m + v/2) of its latent
      (above predict_y's exp(m)), and refuses another likelihood.
 
@@ -62,11 +68,10 @@ def check_kl_sign():
     m, s = z.mean(), z.std()
     nn, pp = np.full(len(y), n), np.full(len(y), p)
     new = h.calc_kl_log_normal(nn, pp, y, m, s)
-    old = h.calc_kl_all(n=nn, p=pp, x=None, y=y, est_m=None, m_type="lasso", log_y=True,
-                        y_pred=np.full(len(y), m))
+    old = np.mean(nbinom(n, p).logpmf(y) - norm.logpdf(z, m, s))  # the density, as before
     assert new > 0 > old, (new, old)
     print(f"[ok] a fitted Gaussian of log(y + 1) scores KL {new:.3f} on the count scale "
-          f"({old:.3f} with calc_kl_all's density)")
+          f"({old:.3f} with a density of log(y + 1))")
 
 
 def check_mean():
@@ -77,21 +82,27 @@ def check_mean():
     print("[ok] log_normal_count_mean is the model's mean count")
 
 
-def check_nb_unchanged():
+def check_common_floor():
     rng = np.random.default_rng(9102)
     mu = rng.gamma(2, 5, 500)
-    alpha = 0.5
-    n, p = 1 / alpha, 1 / (1 + alpha * mu)
+    n, p = 2.0, 2.0 / (2.0 + mu)
     y = rng.negative_binomial(n, p).astype(float)
     hat = mu * rng.uniform(0.5, 1.5, len(mu))
-    got = h.calc_kl_all(n=n, p=p, x=None, y=y, est_m=None, m_type="glm", y_pred=hat, alpha=2.0)
-    p_x = nbinom(n=n, p=p).pmf(y)
-    s2 = hat + 2.0 * hat ** 2 + 1e-6
-    q_x = nbinom(n=hat ** 2 / (s2 - hat) + 1e-6, p=hat / s2 + 1e-6).pmf(y)
-    for v in (p_x, q_x):
-        v[v <= 0], v[v >= 1] = 0.001, 0.999
-    assert np.isclose(got, np.mean(np.log(p_x / q_x)), rtol=1e-12), got
-    print("[ok] calc_kl_all's NB KL is unchanged")
+    assert np.allclose(h.nb_log_prob(y, hat, 0.5), nbinom(2.0, 2.0 / (2.0 + hat)).logpmf(y))
+    assert np.isclose(h.calc_kl_nb(n, p, y, hat, 0.5),
+                      np.mean(nbinom(n, p).logpmf(y) - nbinom(2.0, 2.0 / (2.0 + hat)).logpmf(y)))
+    # One row the model makes (nearly) impossible: its log q is the floor,
+    # for an NB (a mean of 1e-12, or 0) and a Gaussian model alike
+    yy, nn, pp = np.array([759.0]), np.array([0.1]), np.array([0.001])
+    floor_kl = float(nbinom(0.1, 0.001).logpmf(759.0) - h.LOG_FLOOR)
+    for kl in [h.calc_kl_nb(nn, pp, yy, np.array([1e-12]), 10.0),
+               h.calc_kl_nb(nn, pp, yy, np.array([0.0]), 10.0),
+               h.calc_kl_log_normal(nn, pp, yy, 0.0, 0.01),
+               h.calc_kl_log_normal(nn, pp, yy, 0.0, 0.0)]:
+        assert np.isfinite(kl) and np.isclose(kl, floor_kl), (kl, floor_kl)
+    assert np.isnan(h.kl_from_log_prob(nn, pp, yy, [np.nan]))  # the fits flag these first
+    print("[ok] nb_log_prob is the NB log pmf; every method's rows share one floor, "
+          "so no KL is infinite")
 
 
 def check_nb_gp_mean():
@@ -118,7 +129,7 @@ def main():
     check_log_count_prob()
     check_kl_sign()
     check_mean()
-    check_nb_unchanged()
+    check_common_floor()
     check_nb_gp_mean()
     print("\nall checks passed")
 
