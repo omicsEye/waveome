@@ -8,8 +8,10 @@ Synthetic inputs with known answers:
   4. pooled permutation tests call exactly the components built to be
      significant, an interaction only when it rejects under both covariates,
      and a test with a non-finite observed statistic is not called;
-  5. confusion counts and F1 / FDR match a hand count, and failed fits are
-     counted per setting and method;
+  5. confusion counts and F1 / FDR match a hand count, failed fits are
+     counted per setting, method and kind, the KL / MSE summary leaves out
+     outcomes with all-zero training counts and error rows, and calls and
+     scores leave out those outcomes too;
   6. the whole script runs end to end on synthetic cell pickles, including
      an empty cell.
 
@@ -69,7 +71,8 @@ def make_metrics(run_id, features):
         for method, f in features.items():
             rows.append(dict(model=method, output=o, features=f[o]))
     return pd.DataFrame(rows).assign(**SETTING, run_id=run_id,
-                                     train_kl=0.1, holdout_kl=0.1)
+                                     train_kl=0.1, holdout_kl=0.1,
+                                     train_mse=1.0, holdout_mse=1.0)
 
 
 def check_norm_and_baseline_calls():
@@ -174,6 +177,32 @@ def check_fit_failures():
     print("[ok] failed fits counted per setting, method and kind, only where recorded")
 
 
+def check_fit_summary():
+    m = pd.concat([make_metrics(r, {"glm": {o: "time" for o in ["y1", "y2", "y3", "y4"]}})
+                   for r in range(3)], ignore_index=True)
+    m["holdout_kl"] = np.arange(len(m), dtype=float)
+    m["holdout_mse"] = 1.0
+    m["train_all_zero"] = False
+    # One outcome with all-zero training counts (left out for every method)
+    # and one GLM error row (NaN scores, left out)
+    m.loc[(m.run_id == 0) & (m.output == "y2"), "train_all_zero"] = True
+    m.loc[(m.run_id == 1) & (m.output == "y3") & (m.model == "glm"), ["holdout_kl", "holdout_mse"]] = np.nan
+    f = agg.fit_summary(m).set_index("model")
+    assert f.n_scored.to_dict() == {"glm": 10, "waveome_penalized": 11}, f
+    assert f.n_all_zero.to_dict() == {"glm": 1, "waveome_penalized": 1}, f
+    keep = m[~m.train_all_zero & m.holdout_kl.notna()]
+    for model, g in keep.groupby("model"):
+        assert np.isclose(f.loc[model, "kl_median"], g.holdout_kl.median())
+        assert np.isclose(f.loc[model, "kl_mean"], g.holdout_kl.mean())
+    print("[ok] KL / MSE summary leaves out all-zero training outcomes (counted) and error rows")
+    # Calls: the all-zero outcome is left out for every method, nothing else
+    calls = pd.DataFrame(agg.method_calls(m))
+    kept, n = agg.drop_all_zero(calls, m)
+    assert n == 1 and len(kept) == len(calls) - 1, (n, len(kept), len(calls))
+    assert not ((kept.run_id == 0) & (kept.output == "y2")).any()
+    print("[ok] calls and scores leave out all-zero training outcomes")
+
+
 def check_end_to_end():
     rng = np.random.default_rng(9102)
     feats = {"glm": {o: "time" for o in ["y1", "y2", "y3", "y4"]}}
@@ -190,6 +219,8 @@ def check_end_to_end():
             met["fit_status"] = np.where(met.model == "glm", "ok", None)
             if r == 0:
                 met.loc[(met.model == "glm") & (met.output == "y1"), ["features", "fit_status"]] = ["", "no_fit"]
+            if r == 1:  # a GLM fit that raised
+                met.loc[(met.model == "glm") & (met.output == "y2"), ["features", "fit_status"]] = ["", "error:ValueError"]
             with open(os.path.join(cells, f"cell_rate4_units10_eps0_alpha0.5_run{r}.pickle"), "wb") as h:
                 pickle.dump({"metrics": met,
                              "permutation_draws": make_draws(r, rng).drop(columns=list(SETTING) + ["run_id"]),
@@ -213,13 +244,16 @@ def check_end_to_end():
         glm = s[(s.method == "glm") & (s.level == "covariate") & (s.output == "all")].iloc[0]
         # glm calls time everywhere (4 TP per replicate) but in its failed
         # fit, and misses treat on y3, y4
-        assert (glm.tp, glm.fp, glm.fn, glm.tn) == (47, 0, 25, 24)
+        assert (glm.tp, glm.fp, glm.fn, glm.tn) == (46, 0, 26, 24)
         pen = s[(s.method == "waveome_penalized") & (s.level == "covariate")
                 & (s.output == "all")].iloc[0]
         assert (pen.tp, pen.fp, pen.fn, pen.tn) == (12 * 4, 0, 12 * 2, 12 * 2)
         f = pd.read_csv(os.path.join(out, "fit_failures.csv")).set_index("model")
         assert f.n_fits.to_dict() == {"glm": 48} and f.no_fit.to_dict() == {"glm": 1}, f
+        assert f.error.to_dict() == {"glm": 1}, f
         assert "failed fits" in p.stdout, p.stdout
+        assert ok.n_error.sum() == 1 and "1 cell(s) with error rows" in p.stdout, p.stdout
+        assert len(pd.read_csv(os.path.join(out, "fit_summary.csv")))
     print("[ok] end to end on synthetic cell pickles, empty cell reported, failed fits tabled")
 
 
@@ -229,6 +263,7 @@ def main():
     check_penalized_calls()
     check_scores()
     check_fit_failures()
+    check_fit_summary()
     check_end_to_end()
     print("\nall checks passed")
 

@@ -141,26 +141,44 @@ Status: `[ ]` open · `[~]` in progress · `[x]` done
     (1e-300; each family had its own, and the NB one gave an infinite KL);
     mean KL is dominated by a few cells, so report the median with it;
   - a failed fit (no model, a failed Wald test, non-finite predictions, or
-    an exception) is flagged in `fit_status`, makes no calls, and is scored
-    with the training-mean fallback (intent to treat; NaN scores after an
-    exception); NB-ARD and ARD failed in ~1 in 5 small cells unflagged,
+    an exception) is flagged in `fit_status` and makes no calls (except
+    waveome_penalized, whose calls come from the permutation tests); it is
+    scored with the training-mean fallback (intent to treat), except a
+    failed Wald test, scored with the fitted model, and an exception, with
+    NaN scores; NB-ARD and ARD failed in ~1 in 5 small cells unflagged,
     ARD keeping its features; an exception in a baseline no longer loses
-    the cell;
+    the cell (cells with error rows are listed by `sim_aggregate.py`);
   - mixed model: likelihood-ratio tests by ML, Wald tests and the final
     fit by REML; its SD includes each seen unit's random-effect
     uncertainty;
   - GAM: units outside its fit get the pooled training mean count;
   - lasso: SD from its cross-validated error;
-  - ARD: lengthscales bounded below at 1e-3 (one collapsing to ~1e-8 made
-    its predictions NaN in ~1 in 7 small cells; a noise-variance floor did
-    not help); its calls are unchanged;
+  - ARD and NB-ARD: lengthscales bounded below at 1e-3 (one collapsing to
+    ~1e-8 made predictions NaN: ARD ~1 in 7, NB-ARD ~1 in 4 small-cell fits;
+    a noise-variance floor did not help), and a lengthscale the fit never
+    moved from its start is not selected: at 10 units the start (~5) is
+    inside the selection window (0.01, 6), so every column without a
+    gradient was "selected", and ARD called treat in 91% of fits on
+    outcomes without it (20% after);
+  - outcomes whose training counts are all zero (~30 of 1,800 at 10 units x
+    rate 2) are left out of every method's KL/MSE summaries
+    (`fit_summary.csv`) and of calls and scores, and counted: no method has
+    information there (a GP fit to a constant "selected" every term);
+  - a stale library install stops a cell before any work;
   - the permutation resume's de-duplication (5e89a45) is signed off under
     the methodology lock: it only stops a re-run deterministic draw being
     counted twice.
   *Pegasus (pull only when nothing is queued: queued tasks read the
   script when they start):*
+  0. pre-flight in a temporary clone of the new code, with the venv
+     (statsmodels 0.15.0 there, untested locally; the tests import the
+     clone's library): `python tests/test_sim_baselines.py`,
+     `test_sim_kl.py`, `test_sim_aggregate.py`, `test_sim_treat_arms.py`,
+     `test_permutation_nonfinite.py` (short `RAY_TMPDIR`), as a short job;
   1. cancel the running sweep; pull; reinstall the library (see
-     `sim_waveome_hpc_script.sh`);
+     `sim_waveome_hpc_script.sh`); then one small cell with `--single` and
+     its own `--out-dir`, as a short job (a cell stops at once if the
+     install is stale);
   2. move the old `cells/` aside (do not mix old and new pickles; delete
      it once the new sweep is aggregated), with its `.perm.csv` and
      `.search` checkpoints, which hold the old data's draws;

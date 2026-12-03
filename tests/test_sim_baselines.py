@@ -34,8 +34,11 @@ anything; its GAM could not test treat or treat x time. Checked here:
   10. a fit that fails (NB-ARD or ARD with non-finite predictions, a
      constant training outcome) is flagged, makes no calls and is scored
      with the training-mean fallback, and a fit that raises becomes an
-     "error:" row rather than losing the cell; ARD's lengthscales are
-     bounded below (a collapsing one made its predictions NaN).
+     "error:" row rather than losing the cell; ARD's and NB-ARD's
+     lengthscales are bounded below (a collapsing one made their predictions
+     NaN), and a lengthscale still at its start is not selected; a GP's
+     -inf log probability is floored, not failed; and a stale install stops
+     a cell before any work.
 
 No pytest in this environment, so this runs directly:
 
@@ -43,6 +46,7 @@ No pytest in this environment, so this runs directly:
 """
 import os
 import sys
+import tempfile
 import warnings
 
 # One BLAS thread, as the sweep sets, before numpy is imported here
@@ -262,9 +266,17 @@ def check_mixed():
         zz = np.array([1.0 if n == "id" else row[n].iloc[0] for n in cov.index])
         assert np.isclose(h.mixed_pred_sd(m, row)[0] ** 2, m.scale + zz @ cov.to_numpy() @ zz), name
         assert np.allclose(h.mixed_pred_sd(m, new), h.mixed_pred_sd(m, new.iloc[:5])), name
-    # The final model is fit by REML (the selection tests by ML)
-    best, _ = h.return_linear_terms(**mods, df=d)
+    # The fixed effects are tested on, and the final model is, a REML fit
+    # (the selection tests use ML)
+    from statsmodels.regression.mixed_linear_model import MixedLMResults
+    tested, wald = [], MixedLMResults.wald_test_terms
+    MixedLMResults.wald_test_terms = lambda self, *a, **k: tested.append(self.method) or wald(self, *a, **k)
+    try:
+        best, _ = h.return_linear_terms(**mods, df=d)
+    finally:
+        MixedLMResults.wald_test_terms = wald
     assert isinstance(best, h.MixedLMResultsWrapper) and best.method == "REML", type(best)
+    assert tested == ["REML"], tested
 
     # The refit keeps the random effects of the model the tests chose. With a
     # unit intercept and no slopes, the intercept-only model is chosen; the
@@ -414,6 +426,29 @@ def check_failures_flagged():
     assert out["status"] == "ok" and h.ARD_MIN_LENGTHSCALE < 0.01
     assert np.isclose(float(ls.transform.forward(-1e3)), h.ARD_MIN_LENGTHSCALE), ls.transform
     assert (ls.numpy() >= h.ARD_MIN_LENGTHSCALE).all()
+    # NB-ARD's too
+    m = h.fit_nb_ard(design[0], tr.y1.values, *h.nb_ard_inducing_points(design[0], 3))
+    assert np.isclose(float(m.kernel.lengthscales.transform.forward(-1e3)), h.ARD_MIN_LENGTHSCALE)
+    # A lengthscale still at its start (a column with no gradient) is not
+    # selected, even inside (0.01, 6)
+    start = h.ard_initial_lengthscales(design[0])
+    ls_test = start.copy()
+    ls_test[:3] = [2.0, 1e-3, 7.0]
+    sel = h.ard_selected(ls_test, design[0])
+    assert sel[0] and not sel[1] and not sel[2] and not sel[3:].any(), sel
+
+    # A GP's log probability of -inf is floored, as every method's is; only
+    # NaN fails the fit
+    m = h.fit_nb_ard(design[0], tr.y1.values, *h.nb_ard_inducing_points(design[0], 3))
+    parts = [("train", design[0], tr, td), ("holdout", design[1], ho, hd)]
+    log_prob = h.gp_log_prob
+    for bad, want_ok in [(-np.inf, True), (np.nan, False)]:
+        h.gp_log_prob = lambda *a: np.r_[bad, log_prob(*a)[1:]]
+        try:
+            scores, ok = h.score_nb_gp(m, "y1", parts, tr.y1.mean())
+        finally:
+            h.gp_log_prob = log_prob
+        assert ok == want_ok and np.isfinite(scores["holdout_kl"]), (bad, ok, scores)
 
     # An error in a fit, and in waveome's scoring
     def broken(o, *a):
@@ -427,6 +462,25 @@ def check_failures_flagged():
           "errors become error rows")
 
 
+def check_stale_install():
+    """A cell stops before any work when the installed library is not this
+    checkout's (it would run older code)."""
+    prov = h.provenance
+    h.provenance = lambda: {**prov(), "waveome_sha256": "stale"}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                h.run_cell(2, 10, 0.0, 0.5, 0, tmp, 1)
+            except RuntimeError as exc:
+                assert "reinstall" in str(exc), exc
+                assert not os.listdir(tmp), os.listdir(tmp)
+            else:
+                raise AssertionError("run_cell ran with a stale install")
+    finally:
+        h.provenance = prov
+    print("[ok] a stale install stops the cell before any work")
+
+
 def main():
     check_regeneration()
     check_glm_selects()
@@ -438,6 +492,7 @@ def main():
     check_mixed()
     check_lasso_ard()
     check_failures_flagged()
+    check_stale_install()
     print("\nall checks passed")
 
 

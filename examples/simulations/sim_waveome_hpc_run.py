@@ -341,8 +341,9 @@ def return_linear_terms(m_time, m_intercept, m_fe, df, cutoff=0.05):
                 data=df,
                 groups="id"
             ).fit(reml=True)
-        except Exception:
-            pass  # test on the ML fit
+        except Exception as exc:  # noqa: BLE001 - test on the ML fit
+            print(f"mixed model: REML refit failed ({type(exc).__name__}: {exc}); "
+                  "Wald tests on the ML fit")
 
     # Now get significant fixed effects from best model
     wt = wald_mod.wald_test_terms(scalar=True)
@@ -604,7 +605,10 @@ def score_nb_gp(model, o, parts, train_mean):
     with np.errstate(over="ignore", invalid="ignore"):
         for part, x, df, _ in parts:
             preds[part] = (gp_log_prob(model, x, df[o]), nb_gp_mean_count(model, x))
-    ok = all(np.isfinite(np.r_[lq, hat]).all() for lq, hat in preds.values())
+    # A log probability of -inf is floored, as for every method; NaN or +inf,
+    # or a non-finite mean count, is a failed fit
+    ok = all(not np.isnan(lq).any() and (lq < np.inf).all() and np.isfinite(hat).all()
+             for lq, hat in preds.values())
     out = {}
     for part, x, df, true in parts:
         y = df[o].to_numpy(dtype=float)
@@ -646,7 +650,7 @@ def nb_gp_mean_count(model, x):
 NB_ARD_INDUCING = 500
 
 
-# ARD's lowest lengthscale (fit_ard)
+# ARD's and NB-ARD's lowest lengthscale (ard_kernel)
 ARD_MIN_LENGTHSCALE = 1e-3
 
 
@@ -665,6 +669,29 @@ def ard_initial_lengthscales(x):
     return np.full(d, np.sqrt(d))
 
 
+def ard_kernel(x):
+    """The ARD squared-exponential kernel of ARD and NB-ARD: lengthscales
+    start at sqrt(columns) (ard_initial_lengthscales) and are bounded below
+    at ARD_MIN_LENGTHSCALE. One collapsing to ~1e-8 made the predictions NaN
+    (ARD in ~1 in 7 small-cell fits, NB-ARD in 1 in 6 to 1 in 3). The bound is
+    under the selection rule's 0.01, so a collapsed lengthscale is still not
+    selected."""
+    kernel = gpflow.kernels.SquaredExponential(lengthscales=ard_initial_lengthscales(x))
+    kernel.lengthscales = gpflow.Parameter(
+        kernel.lengthscales.numpy(), transform=gpflow.utilities.positive(lower=ARD_MIN_LENGTHSCALE))
+    return kernel
+
+
+def ard_selected(ls, x):
+    """Columns ARD and NB-ARD select: a lengthscale in (0.01, 6) that the fit
+    moved from its start. At 10 units the start, sqrt(columns) ~5, is inside
+    (0.01, 6), and a column with no gradient (e.g. a control unit's
+    id x treat, all zeros) never leaves it; such columns were selected
+    regardless (ARD called treat in 12 of 12 fits on outcomes without it,
+    against 2 of 12 counting lengthscales that moved)."""
+    return (ls < 6) & (ls > 0.01) & ~np.isclose(ls, ard_initial_lengthscales(x))
+
+
 def nb_ard_inducing_points(x, random_seed):
     """Inducing points for NB-ARD, and whether to train them."""
     n = x.shape[0]
@@ -678,9 +705,7 @@ def nb_ard_inducing_points(x, random_seed):
 def fit_nb_ard(x, y, inducing, train_inducing):
     """Sparse variational GP, ARD squared-exponential kernel, NB likelihood."""
     model = gpflow.models.SVGP(
-        kernel=gpflow.kernels.SquaredExponential(
-            lengthscales=ard_initial_lengthscales(x)
-        ),
+        kernel=ard_kernel(x),
         likelihood=waveome.likelihoods.NegativeBinomial(),
         inducing_variable=inducing,
         num_data=x.shape[0],
@@ -774,7 +799,8 @@ def fit_lasso(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
 def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     """Exact GP regression of log(y + 1) for outcome `o` with an ARD squared
     exponential kernel on the lm_design columns; features are the terms
-    whose lengthscale is in (0.01, 6).
+    whose lengthscale is in (0.01, 6) and moved from its start (ard_selected;
+    ard_kernel bounds the lengthscales below).
 
     Scored on the count scale like the NB methods: the KL uses each count's
     probability under the GP's predictive Normal of log(y + 1) (mean and
@@ -789,12 +815,7 @@ def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     """
     x_train, x_holdout, names = design if design is not None else lm_design(train_df, holdout_df)
     z = np.log(train_df[o].to_numpy(dtype=float) + 1)
-    kernel = gpflow.kernels.SquaredExponential(lengthscales=ard_initial_lengthscales(x_train))
-    # Lengthscales bounded below: one collapsing to ~1e-8 made the
-    # predictions of ~1 in 7 small-cell fits NaN. The bound is below the
-    # selection rule's 0.01, so a collapsed lengthscale is still not selected.
-    kernel.lengthscales = gpflow.Parameter(
-        kernel.lengthscales.numpy(), transform=gpflow.utilities.positive(lower=ARD_MIN_LENGTHSCALE))
+    kernel = ard_kernel(x_train)
     gp = gpflow.models.GPR(
         data=(
             tf.convert_to_tensor(x_train, dtype=tf.dtypes.double),
@@ -818,7 +839,7 @@ def fit_ard(o, train_df, holdout_df, train_dict, holdout_dict, design=None):
     scores, ok = _score_log_normal(
         o, [("train", train_df, train_dict), ("holdout", holdout_df, holdout_dict)], mu_sd, z)
     # A fit with non-finite predictions makes no calls
-    features = design_terms(names[(ls < 6) & (ls > 0.01)]) if ok else []
+    features = design_terms(names[ard_selected(ls, x_train)]) if ok else []
     return {"features": ",".join(features), "status": "ok" if ok else "nonfinite", **scores}
 
 
@@ -827,7 +848,8 @@ def fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict, desig
     """NB-ARD for outcome `o` (fit_nb_ard: sparse variational GP, ARD kernel
     on the lm_design columns, NB likelihood; inducing points from
     nb_ard_inducing_points with the cell's seed); features are the terms
-    whose lengthscale is in (0.01, 6).
+    whose lengthscale is in (0.01, 6) and moved from its start (ard_selected;
+    ard_kernel bounds the lengthscales below).
 
     Scored by score_nb_gp, as waveome is: the KL from the model's predictive
     count pmf, the MSE from its mean count (nb_gp_mean_count). (The MSE once
@@ -845,7 +867,7 @@ def fit_nb_ard_baseline(o, train_df, holdout_df, train_dict, holdout_dict, desig
         model, o, [("train", x_train, train_df, train_dict), ("holdout", x_holdout, holdout_df, holdout_dict)],
         train_df[o].mean())
     # A fit with non-finite predictions makes no calls
-    features = design_terms(names[(ls < 6) & (ls > 0.01)]) if ok else []
+    features = design_terms(names[ard_selected(ls, x_train)]) if ok else []
     return {"features": ",".join(features), "status": "ok" if ok else "nonfinite", **scores}
 
 SCORE_KEYS = ["train_kl", "holdout_kl", "train_mse", "holdout_mse"]
@@ -1187,6 +1209,7 @@ def run_simulation(
     # Each fit's status ("ok", or how it failed: "no_fit", "wald_failed",
     # "nonfinite", "error:<type>"), for sim_aggregate.py's fit_failures.csv
     output_df["fit_status"] = None
+    output_df["train_all_zero"] = False
     output_df[["train_kl", "holdout_kl", "train_mse", "holdout_mse"]] = np.nan
 
     # Output names
@@ -1203,6 +1226,11 @@ def run_simulation(
     if sim_df is None:
         print("Simulating data failed!")
         return pd.DataFrame(), None, None
+
+    # An outcome whose training counts are all zero holds no information for
+    # any method; its scores are left out of sim_aggregate.py's summaries
+    for o in output_names:
+        output_df.loc[output_df["output"] == o, "train_all_zero"] = bool((train_df[o] == 0).all())
 
     # Get the full list of IDs
 
@@ -1639,8 +1667,13 @@ def run_cell(rate, units, epsilon, alpha, run_id, out_dir, num_jobs):
     # outcomes still being searched
     search_checkpoint = out_path + ".search"
 
-    # Up front, so a stale install is reported before hours of compute
+    # Up front, so a stale install stops the cell before hours of compute:
+    # an older library would run older code (and could fail after them)
     prov = provenance()
+    if prov["waveome_sha256"] != prov["checkout_waveome_sha256"]:
+        raise RuntimeError(
+            f"the installed waveome ({prov['waveome_path']}) differs from this "
+            "checkout's; reinstall it (see sim_waveome_hpc_script.sh)")
 
     start_time = time.time()
     metrics, perm_draws, resources = run_simulation(

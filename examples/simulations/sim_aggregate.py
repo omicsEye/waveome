@@ -5,19 +5,27 @@ Reads every cell pickle written by sim_waveome_hpc_run.py and writes, to
 
   cell_status.csv     one row per cell: ok or empty (the data simulation
                       failed), code commit, training size, run time, peak
-                      memory, and how many permutation draws were dropped
+                      memory, how many permutation draws were dropped, and
+                      how many rows record an error (n_error: the fit
+                      raised; delete the cell's pickle to rerun it)
   metrics.csv         every cell's per-method, per-outcome rows (features,
                       KL, MSE), for the KL / MSE figures
   penalized_tests.csv the penalized variant's permutation tests: p-value,
                       BH q-value and hit, per replicate, outcome and component
   calls.csv           covariates and terms each method called, per replicate
-                      and outcome
+                      and outcome (outcomes whose training counts were all
+                      zero are left out of calls and scores, for every
+                      method: no method has information there)
   scores.csv          TP / FP / FN / TN, sensitivity, specificity, precision,
                       F1 and realized FDR, per setting, method, level and
                       outcome (outcome "all" pools the four)
-  fit_failures.csv    per setting and method, how many fits failed, for the
-                      every method (each row's fit_status); a failed fit
-                      makes no calls, which is scored as such
+  fit_failures.csv    per setting and method, how many fits failed (each
+                      row's fit_status); a failed fit makes no calls, which
+                      is scored as such
+  fit_summary.csv     per setting and method, holdout KL and MSE (median,
+                      quartiles, mean), leaving out outcomes whose training
+                      counts were all zero (no method has information
+                      there; counted in n_all_zero) and error rows
 
 Penalized variant (author's decisions, IMPLEMENTATION_PLAN frozen decision 5):
 draws are pooled over all replicates of a setting, one family per
@@ -114,9 +122,13 @@ def load_cells(cell_dir):
             status.append({**row, "status": "empty"})
             continue
         r = pd.DataFrame(res)
+        fs = d["metrics"].get("fit_status", pd.Series(dtype=object))
         status.append({**row, "status": "ok", "n_train": int(r["n_train"].iloc[0]),
                        "hours": r["wall_s"].sum() / 3600,
-                       "peak_gb": r["peak_rss_gb"].max()})
+                       "peak_gb": r["peak_rss_gb"].max(),
+                       # .str, not astype(str), which (pandas 2.1) turned the
+                       # frame's own None into "None"
+                       "n_error": int(fs.str.startswith("error", na=False).sum())})
         metrics.append(d["metrics"].assign(**setting))
         if d.get("permutation_draws") is not None:
             draws.append(d["permutation_draws"].assign(**setting))
@@ -214,6 +226,21 @@ def method_calls(metrics):
     return rows
 
 
+def drop_all_zero(calls, metrics):
+    """Calls without the outcomes whose training counts were all zero, for
+    every method: no method has information there (a GP fit to a constant
+    moves its lengthscales arbitrarily and "selects" every term). Returns
+    the calls kept and how many (replicate, outcome) pairs were left out."""
+    if "train_all_zero" not in metrics or not len(calls):
+        return calls, 0
+    key = SETTING + ["run_id", "output"]
+    zero = metrics.loc[metrics["train_all_zero"].fillna(False).astype(bool), key].drop_duplicates()
+    if not len(zero):
+        return calls, 0
+    m = calls.merge(zero.assign(_zero=True), on=key, how="left")
+    return calls[m["_zero"].isna().to_numpy()].reset_index(drop=True), len(zero)
+
+
 def score(calls):
     """Confusion counts and rates per setting, method, level and outcome."""
     rows = []
@@ -251,21 +278,50 @@ FAILURES = ["no_fit", "wald_failed", "nonfinite", "error"]
 
 def fit_failures(metrics):
     """Fits per setting and method, and how many failed: "no_fit" (no model),
-    "wald_failed" (a model, but no tests), "nonfinite" (non-finite
+    "wald_failed" (a model, but no usable tests), "nonfinite" (non-finite
     predictions) or "error" (the fit raised; any "error:<type>"). A failed
-    fit makes no calls, and is scored with a training-mean fallback (NaN
-    scores after an error). Rows without a fit_status are left out."""
+    fit makes no calls, except waveome_penalized's, whose calls come from the
+    permutation tests. It is scored with a training-mean fallback, except
+    "wald_failed", scored with the fitted model, and "error", with NaN
+    scores. Rows without a fit_status are left out."""
     cols = ["n_fits"] + FAILURES + ["failure_rate"]
     if "fit_status" not in metrics:
         return pd.DataFrame(columns=SETTING + ["model"] + cols)
     m = metrics.dropna(subset=["fit_status"])
-    kind = m.fit_status.astype(str).str.split(":").str[0]
+    kind = m.fit_status.str.split(":").str[0]
     out = (m.assign(**{f: kind == f for f in FAILURES})
            .groupby(SETTING + ["model"])
            .agg(n_fits=("fit_status", "size"), **{f: (f, "sum") for f in FAILURES})
            .reset_index())
     out["failure_rate"] = out[FAILURES].sum(axis=1) / out.n_fits
     return out
+
+
+def fit_summary(metrics):
+    """Holdout KL and MSE per setting and method: median, quartiles and mean
+    (a few cells dominate the mean). Outcomes whose training counts were all
+    zero are left out for every method: no method has information there,
+    and a training-mean fallback of 0 scored ~230 nats where an NB GP did
+    not. Error rows (NaN scores) are left out too."""
+    cols = ["n_scored", "n_all_zero", "kl_median", "kl_q25", "kl_q75", "kl_mean",
+            "mse_median", "mse_mean"]
+    if not len(metrics):
+        return pd.DataFrame(columns=SETTING + ["model"] + cols)
+    zero = (metrics["train_all_zero"].fillna(False).astype(bool) if "train_all_zero" in metrics
+            else pd.Series(False, index=metrics.index))
+    m = metrics[~zero & metrics.holdout_kl.notna()]
+    g = m.groupby(SETTING + ["model"])
+    out = pd.DataFrame({
+        "n_scored": g.size(),
+        "kl_median": g.holdout_kl.median(),
+        "kl_q25": g.holdout_kl.quantile(0.25),
+        "kl_q75": g.holdout_kl.quantile(0.75),
+        "kl_mean": g.holdout_kl.mean(),
+        "mse_median": g.holdout_mse.median(),
+        "mse_mean": g.holdout_mse.mean(),
+    })
+    out["n_all_zero"] = metrics[zero].groupby(SETTING + ["model"]).size().reindex(out.index).fillna(0).astype(int)
+    return out.reset_index()[SETTING + ["model"] + cols]
 
 
 def main():
@@ -284,8 +340,10 @@ def main():
     status = status.merge(counts, on=SETTING + ["run_id"], how="left")
     tests = penalized_tests(draws, args.q, args.jobs)
     calls = pd.DataFrame(penalized_calls(tests, metrics) + method_calls(metrics))
+    calls, n_zero = drop_all_zero(calls, metrics)
     scores = score(calls)
     failures = fit_failures(metrics)
+    summary = fit_summary(metrics)
 
     os.makedirs(args.out_dir, exist_ok=True)
     status.to_csv(os.path.join(args.out_dir, "cell_status.csv"), index=False)
@@ -296,6 +354,7 @@ def main():
                  ).to_csv(os.path.join(args.out_dir, "calls.csv"), index=False)
     scores.to_csv(os.path.join(args.out_dir, "scores.csv"), index=False)
     failures.to_csv(os.path.join(args.out_dir, "fit_failures.csv"), index=False)
+    summary.to_csv(os.path.join(args.out_dir, "fit_summary.csv"), index=False)
 
     pd.set_option("display.width", 200)
     ok = status[status.status == "ok"]
@@ -305,6 +364,12 @@ def main():
     print(f"draws dropped: {int(status.n_duplicate.sum())} duplicate, "
           f"{int(status.n_nonfinite.sum())} non-finite, "
           f"in {int((status.n_nonfinite > 0).sum())} cells")
+    print(f"outcomes with all-zero training counts, left out of calls, scores and "
+          f"fit_summary.csv for every method: {n_zero}")
+    if "n_error" in status and status.n_error.fillna(0).sum():
+        bad = status[status.n_error.fillna(0) > 0]
+        print(f"{len(bad)} cell(s) with error rows (a fit raised; delete their pickles "
+              f"and resubmit to rerun): {bad.file.tolist()[:20]}")
     n_obs = int((draws.draw == -1).sum()) if len(draws) else 0
     print(f"penalized tests: {len(tests)} with a p-value "
           f"({n_obs - len(tests)} observed statistics without a usable null)")
