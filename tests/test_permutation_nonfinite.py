@@ -69,7 +69,9 @@ def run(gps, ck, match="no observed statistic"):
         warnings.simplefilter("always")
         res = gps.permutation_significance(
             covariates=COVS, B0=6, B1=6, random_seed=SEED,
-            checkpoint_path=ck, verbose=False)
+            checkpoint_path=ck, verbose=False,
+            # Ray otherwise starts a worker per core on the node (OOM on Pegasus)
+            num_processes=4)
     msgs = [str(w.message) for w in caught if match in str(w.message)]
     return res, gps.permutation_draws, msgs
 
