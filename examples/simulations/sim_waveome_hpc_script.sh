@@ -103,9 +103,15 @@ export TF_NUM_INTRAOP_THREADS=1 TF_NUM_INTEROP_THREADS=1 OMP_NUM_THREADS=1
 export PYTHONUNBUFFERED=1
 # Each task gets its own Ray directory. Ray defaults to /tmp/ray, shared by
 # every task on the node, and tasks sharing it deleted each other's session
-# files mid-run (FileNotFoundError under /tmp/ray/session_*).
-export RAY_TMPDIR=/tmp/ray_$SLURM_JOB_ID
+# files mid-run (FileNotFoundError under /tmp/ray/session_*). It goes on the
+# node's local disk, /local: /tmp sits on the node's in-memory root
+# filesystem (43G, shared with every job there), which filled up and killed
+# tasks ("No space left on device"). /tmp only if /local is not writable.
+RAY_BASE=/tmp
+if [ -d /local ] && [ -w /local ]; then RAY_BASE=/local; fi
+export RAY_TMPDIR=$RAY_BASE/ray_$SLURM_JOB_ID
 mkdir -p "$RAY_TMPDIR"
+echo "Ray temp dir: $RAY_TMPDIR"
 trap 'rm -rf "$RAY_TMPDIR"' EXIT
 
 TASK_ID=$((SLURM_ARRAY_TASK_ID + ${TASK_OFFSET:-0}))
