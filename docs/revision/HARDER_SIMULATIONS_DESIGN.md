@@ -1,7 +1,9 @@
 # Harder simulation regimes: design for review
 
 Status: **draft for author sign-off**. Nothing here is implemented yet. Section 9
-lists the decisions that need an answer before any generator code is written.
+lists the decisions; 1-4 and 7 are answered (2026-12-15), 5 and 6 are open.
+Revised 2026-12-15 to the main harness after the TODO A3/A4 fixes (one
+log-space KL, the corrected baselines, fit statuses, all-zero exclusion).
 
 Covers the reviewer items that change the simulation:
 
@@ -32,12 +34,18 @@ own outputs.
 **Code location.** A new script, `examples/simulations/sim_regimes_hpc_run.py`, with its
 own sbatch wrapper.
 
-- It imports the shared pieces (`StageResources`, `provenance`, `calc_kl_all`, the true
-  kernels) from `sim_waveome_hpc_run.py` without editing that file.
+- It imports the shared pieces from `sim_waveome_hpc_run.py` without editing that file:
+  `StageResources`, `provenance`, the true kernels, the scoring (`LOG_FLOOR`,
+  `kl_from_log_prob`, `calc_kl_nb`, `calc_kl_log_normal`, `log_count_prob`,
+  `score_nb_gp`, the mean-count functions), the failure handling (`run_baseline`, the
+  `fit_status` values, the training-mean fallback) and the all-zero-training exclusion.
+  Every regime is then scored on the same scale, with the same failure and exclusion
+  rules, as the main grid.
 - Each array task of the main sweep reads `sim_waveome_hpc_run.py` when it starts, so the
   file stays exactly as the sweep began.
-- The cost is some duplication. Every baseline in `run_simulation` hard-codes the formula
-  `time + treat`: mixed model, NB-GLM, GAM, lasso, and the ARD design matrix. Regimes C
+- The cost is some duplication. The baselines hard-code `time` and `treat`: the mixed
+  model, NB-GLM and GAM formulas (time, treat, time:treat), and the lasso / ARD / NB-ARD
+  design (`lm_design`). Regimes C
   and E need those baselines written for a list of covariates. The regime script carries
   that generalized copy.
 - No `waveome/` library change is planned except possibly for regime D (section 6). Any
@@ -167,11 +175,12 @@ real one.
    only the permutation draws, which is not enough for this.
 
 **Baselines.** `z` is added as a fixed effect in the mixed model, NB-GLM and lasso, as a
-linear term in the GAM, and as an input dimension in ARD. Random effects stay as in the
-main grid (id, id × time, id × treat), so the mixed-model random-slope search does not grow.
+linear term in the GAM, and as an input dimension in ARD and NB-ARD. Random effects stay
+as in the main grid (candidates `1 + time`, `1`, none), so the mixed-model random-slope
+search does not grow.
 
-**Optional second pair (Decision 2):** a unit-level continuous covariate correlated with
-`treat`, testing a binary/continuous pair. It adds about 50% to this regime's cost.
+A second pair (a unit-level covariate correlated with `treat`) was considered and
+dropped (Decision 2).
 
 ## 6. Regime D: zero inflation (R1.M2 + tracker item 8 / R1.M4)
 
@@ -189,17 +198,18 @@ main grid (id, id × time, id × treat), so the mixed-model random-slope search 
   - log-normal (Gaussian on `log1p`).
 - **Scoring:** selection as in the main grid, plus holdout KL of each fitted predictive
   distribution against the true ZINB distribution.
-- **KL for the ZINB truth.** `calc_kl_all` currently assumes the truth is NB with parameters
-  (p, n). It needs a ZINB-truth variant. That change lives in the regime script.
+- **KL for the ZINB truth.** `kl_from_log_prob` takes the truth as NB (n, p) through
+  `true_log_pmf`. Regime D needs the ZINB truth's log pmf in its place; each method's
+  log q (NB, ZINB, or the count-bin probability of a log-normal) and `LOG_FLOOR` are
+  unchanged. That variant lives in the regime script.
 - **Library check (T5).** `ZeroInflatedNegativeBinomial` exists (`waveome/likelihoods.py`,
   selectable as `"zeroinflated_negativebinomial"` in `utilities.py`), but nobody has
   checked that it works end to end through the penalized fit, the permutation and the
   search. If it needs a library fix, regime D waits for the main sweep to finish (frozen
   venv).
 
-**Optional (Decision 3):** a covariate-dependent π, with zeros more common in the treated
-group. This is a harder confounding case, since an NB fit would credit the extra zeros to
-`treat`.
+A covariate-dependent π (zeros more common in the treated group) was considered and
+dropped (Decision 3): constant π answers what the reviewers asked.
 
 ## 7. Regime E: noise covariates (R1.M2) and split runs (R1.M3, R2.4)
 
@@ -240,9 +250,15 @@ against 2). The proposal is 160 and 640 only for this regime.
 
 **Baselines need unseen-id handling.**
 
-- `get_mixed_preds` already sets a missing unit's random effect to zero.
-- NB-GLM (`C(id, levels=id_list)`), GAM and ARD use `id` as fixed effects or dummies. An
-  unseen unit must get the population-level prediction (zero `id` effect) instead.
+- Already handled by the main harness:
+  - the mixed model gives a unit without training rows a zero random effect and the
+    marginal random-effect variance in its predictive SD;
+  - the NB-GLM has no `id` term (cluster-robust errors by unit);
+  - the GAM predicts such a unit the pooled training mean count.
+- Still needed: the lasso, ARD and NB-ARD take unit dummies from `lm_design`, built over
+  training and holdout rows together. A unit with no training rows has a dummy column
+  that is constant in training, so its effect must be fixed at zero (the population-level
+  prediction).
 
 **Permutation in split runs (Decision 5).** The split runs report prediction only, so the
 proposal is to skip the permutation stage there and keep the search. This saves most of
@@ -315,8 +331,6 @@ the library as installed, so they can run during the sweep.
 
 ### Cell counts at 50 replicates
 
-| Regime | Levels | Sizes | Cells | waveome fits per cell |
-|---|---|---|---|---|
 Every regime runs at the three noise settings of section 2.
 
 | Regime | Levels | Sizes | Cells | waveome fits per cell |
@@ -362,20 +376,23 @@ GPcounts and LonGP are not included. Before the full submission, a measurement p
 replicate per regime level at 640 and 1,600) will replace these numbers using each cell's
 resources table.
 
-### Decisions needed
+### Decisions
 
 1. **Noise:** decided. Every regime runs at the three diagonal settings of section 2
    (easy, medium, hard), about three times the cost of a single anchor.
-2. **Regime C second pair** (unit-level covariate correlated with `treat`): include or
-   skip? Recommended: skip unless R2.m4 needs a binary example.
-3. **Regime D covariate-dependent zeros:** include or skip? Recommended: skip. Constant π
-   answers what the reviewers asked.
-4. **Regime E sizes:** 160 and 640 only? Recommended: yes.
-5. **Split runs without permutation:** accept that departure from "same permutation
-   strategy in every cell"? It has to be your call, since it touches a frozen decision.
-6. **LonGP:** is MATLAB available on Pegasus for batch jobs?
-7. **Severity levels:** ρ ∈ {0.3, 0.6, 0.9}, π ∈ {0, 0.25, 0.5}, p ∈ {2, 5, 10}. Adjust
-   if you have values matched to iHMP (for example, its observed zero fraction).
+2. **Regime C second pair** (unit-level covariate correlated with `treat`): **skip**
+   (author, 2026-12-15).
+3. **Regime D covariate-dependent zeros:** **skip** (author, 2026-12-15).
+4. **Regime E sizes:** **160 and 640 only** (author, 2026-12-15).
+5. **Split runs without permutation:** *open.* Every regime A-E keeps the permutation
+   test; the question is only the split runs, which score prediction (KL, MSE) and no
+   selection, on the main-grid data whose selection the main sweep already scores with
+   the permutation test. Skipping it there saves most of their cost; keeping it changes
+   no reported number.
+6. **LonGP:** *open:* is MATLAB available on Pegasus for batch jobs?
+7. **Severity levels:** **ρ ∈ {0.3, 0.6, 0.9}, π ∈ {0, 0.25, 0.5}, p ∈ {2, 5, 10}, as
+   proposed** (author, 2026-12-15): general levels spanning mild to severe, not matched
+   to iHMP, since the regimes test the method in general.
 
 ## 10. Build order (one task at a time, each with its acceptance check)
 
@@ -383,7 +400,7 @@ resources table.
 |---|---|---|
 | R1 | Generators for A–E, with truth tables | Severity 0 reproduces `sim_data` exactly for the same seed; shape effects have latent variance 1.0; a plot of example draws per regime for your review |
 | R2 | Regime runner: waveome plus covariate-list baselines; truth table, status column and significance table saved per cell | One smoke cell per regime runs locally; a main-DGP cell with no added covariates gives the same selections as `sim_waveome_hpc_run.py` |
-| R3 | Split runs | Holdout sets are disjoint by unit (subject-wise) or by time (forward); unseen-id predictions equal the population-level ones |
+| R3 | Split runs | Holdout sets are disjoint by unit (subject-wise) or by time (forward); unseen-id predictions equal the population-level ones for every method (lasso, ARD and NB-ARD included) |
 | R4 | Regime D likelihoods and ZINB-truth KL (T5 check) | All three likelihoods fit, permute and produce selections on a smoke cell; KL is zero for the true distribution against itself |
 | R5 | GPcounts wrapper | Install dry run against `requirements-pegasus.txt`; one- and two-sample calls on a smoke cell |
 | R6 | LonGP attempt | Depends on Decision 6 |
