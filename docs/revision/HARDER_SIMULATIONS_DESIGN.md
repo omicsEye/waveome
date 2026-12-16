@@ -1,7 +1,7 @@
 # Harder simulation regimes: design for review
 
 Status: **draft for author sign-off**. Nothing here is implemented yet. Section 9
-lists the decisions; 1-4 and 7 are answered (2026-12-15), 5 and 6 are open.
+lists the decisions, all answered (2026-12-15).
 Revised 2026-12-15 to the main harness after the TODO A3/A4 fixes (one
 log-space KL, the corrected baselines, fit statuses, all-zero exclusion).
 
@@ -340,7 +340,7 @@ Every regime runs at the three noise settings of section 2.
 | C correlated | 3 (ρ) | 3 | 1,350 | 1 |
 | D zero inflation | 3 (π) | 3 | 1,350 | 3 likelihoods |
 | E noise covariates | 3 (p) | 2 | 900 | 1, with 2–6× permutation cost |
-| Splits | 2 | 3 | 900 | 1 (no permutation, if Decision 5) |
+| Splits | 2 | 3 | 900 | 1 (no permutation, Decision 5) |
 | **Total** | | | **5,400** | |
 
 ### Cost: rough, to be replaced by measurement
@@ -384,12 +384,14 @@ resources table.
    (author, 2026-12-15).
 3. **Regime D covariate-dependent zeros:** **skip** (author, 2026-12-15).
 4. **Regime E sizes:** **160 and 640 only** (author, 2026-12-15).
-5. **Split runs without permutation:** *open.* Every regime A-E keeps the permutation
-   test; the question is only the split runs, which score prediction (KL, MSE) and no
-   selection, on the main-grid data whose selection the main sweep already scores with
-   the permutation test. Skipping it there saves most of their cost; keeping it changes
-   no reported number.
-6. **LonGP:** *open:* is MATLAB available on Pegasus for batch jobs?
+5. **Split runs without permutation:** **skip the permutation stage in the split runs
+   only** (author, 2026-12-15). Every regime A-E keeps the permutation test; the split
+   runs score prediction (KL, MSE) and no selection, on the main-grid data whose
+   selection the main sweep already scores with the permutation test. Predictions come
+   from the fitted models, not the permutation, so no reported number changes.
+6. **LonGP:** **MATLAB R2023a runs in batch jobs on Pegasus with a license, and `mex` is
+   present** (checked 2026-12-15). LonGP is attempted (R6); if GPstuff does not compile
+   under R2023a, older modules (2021b, 2018b) are available.
 7. **Severity levels:** **ρ ∈ {0.3, 0.6, 0.9}, π ∈ {0, 0.25, 0.5}, p ∈ {2, 5, 10}, as
    proposed** (author, 2026-12-15): general levels spanning mild to severe, not matched
    to iHMP, since the regimes test the method in general.
